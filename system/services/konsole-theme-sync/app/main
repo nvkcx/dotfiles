@@ -22,6 +22,11 @@ service_sessions() {
   qdbus6 "$1" 2>/dev/null | awk '{print $1}' | grep -E '^/Sessions/[0-9]+$' || true
 }
 
+# Window object paths of one service (/Windows/N).
+service_windows() {
+  qdbus6 "$1" 2>/dev/null | awk '{print $1}' | grep -E '^/Windows/[0-9]+$' || true
+}
+
 # The pty of a session: the stdin of its shell.
 session_pty() {
   local pid
@@ -62,6 +67,28 @@ set_default_profile() {
   printf '%s' "$1" >"$STATE_FILE"
 }
 
+# Sets the in-memory default profile of every running Yakuake/Konsole window
+# (Window.setDefaultProfile takes the name without ".profile"). The rc files
+# alone are not enough: Yakuake reads DefaultProfile once at startup and every
+# session it creates later (Ctrl+D on the last tab keeps the process alive)
+# uses that cached value. On 2026-11-14 the portal answered "light" for the
+# first seconds of the login, Yakuake started in that same second and cached
+# the light profile, and a tab opened 25 minutes later came up light in dark
+# mode. Session.setProfile would also fix open sessions, but Konsole gates it
+# behind the "security sensitive D-Bus API" setting (off by default, and it
+# stays off), so open sessions still get OSC 50.
+set_default_profile_live() {
+  local name="${1%.profile}" svc win
+  while IFS= read -r svc; do
+    [[ -n "$svc" ]] || continue
+    while IFS= read -r win; do
+      [[ -n "$win" ]] || continue
+      qdbus6 "$svc" "$win" org.kde.konsole.Window.setDefaultProfile "$name" >/dev/null 2>&1
+    done < <(service_windows "$svc")
+  done < <(terminal_services)
+  return 0
+}
+
 apply_theme() {
   local mode="$1" profile scheme
   if [[ "$mode" == light ]]; then
@@ -73,12 +100,25 @@ apply_theme() {
   fi
   log "applying $mode"
   set_default_profile "$profile"
+  set_default_profile_live "$profile"
   apply_scheme_live "$scheme"
 }
 
-# The portal's color-scheme: 1 = prefer dark, 2 = prefer light.
+# Startup mode, read from the color scheme itself instead of the portal: at
+# login the service starts together with xdg-desktop-portal, and its first
+# answer can be wrong (it said "light" in dark mode for ~15 s on 2026-11-14).
+# kreadconfig6 with the bare file name merges kdedefaults, so this is the
+# effective Window background; luminance below the midpoint means dark. Falls
+# back to the portal if kdeglobals gives nothing usable.
 current_mode() {
-  local out
+  local bg r g b out
+  bg=$(kreadconfig6 --file kdeglobals --group Colors:Window --key BackgroundNormal 2>/dev/null || true)
+  if [[ "$bg" =~ ^([0-9]+),([0-9]+),([0-9]+) ]]; then
+    r=${BASH_REMATCH[1]} g=${BASH_REMATCH[2]} b=${BASH_REMATCH[3]}
+    if ((r * 299 + g * 587 + b * 114 >= 128000)); then echo light; else echo dark; fi
+    return
+  fi
+  # The portal's color-scheme: 1 = prefer dark, 2 = prefer light.
   out=$(gdbus call --session --dest org.freedesktop.portal.Desktop \
     --object-path /org/freedesktop/portal/desktop \
     --method org.freedesktop.portal.Settings.Read \
@@ -107,13 +147,13 @@ send_osc_retry() {
 # a case neither DefaultProfile nor the NameOwnerChanged watcher covers: Ctrl+D
 # on Yakuake's last tab does NOT kill the process (killall does); Yakuake just
 # creates a new session inside the same live process. That session uses the
-# DefaultProfile Yakuake cached in memory (org.kde.config.Settings) when the
-# process started -- never refreshed even if yakuakerc on disk says otherwise
-# -- so it comes up with the theme that was active at startup, not the
-# current one. Confirmed by hand: with Yakuake running, switching theme and
-# then closing/reopening the last tab left the new session on the old
-# profile. Polling (1 s, a couple of cheap qdbus6 calls) is the only way to
-# notice "new session", because Yakuake emits no D-Bus signal for it.
+# DefaultProfile Yakuake cached in memory when the process started -- never
+# re-read from yakuakerc on disk -- so it comes up with the theme that was
+# active at startup, not the current one. set_default_profile_live now
+# refreshes that cache on every theme change; this stays as a backup for a
+# window that appears between a change and the next poll. Polling (1 s, a
+# couple of cheap qdbus6 calls) is the only way to notice "new session",
+# because Yakuake emits no D-Bus signal for it.
 watch_new_sessions() {
   local seen="" osc svc path pty key pid
   while true; do
