@@ -225,15 +225,31 @@ local function find_project_main(p_type, root, dir)
   return nil, nil, candidates
 end
 
+-- Shell prefix that puts a JDK first ==> JAVA_HOME + PATH
+local function jdk_env(path)
+  return string.format('export JAVA_HOME=%s && export PATH="$JAVA_HOME/bin:$PATH" && ', vim.fn.shellescape(path))
+end
+
+-- JDK of a project without a pinned level ==> prefix, major: .sdkmanrc or
+-- SDKMAN's current (util/jdks.lua, also jdtls's default runtime), else the
+-- terminal's java with no prefix.
+local function project_prefix(dir)
+  local path, major = require("util.jdks").project_jdk(dir)
+  if path then
+    return jdk_env(path), major
+  end
+  return "", java_major()
+end
+
 -- Prefix that points Maven/Gradle at the JDK the project asks for ==> the same
 -- one jdtls picks (see util/jdks.lua), not whatever `java` the terminal has.
--- Empty when the project does not say or no suitable JDK is installed.
+-- When the build does not say: the project's JDK (project_prefix).
 -- Returns prefix, major of the JDK that will run (the terminal's when no prefix).
 local function jdk_prefix(p_type, root)
   local jdks = require("util.jdks")
   local want = jdks.target_release(p_type, root)
   if not want then
-    return "", java_major()
+    return project_prefix(root)
   end
   local path, major = jdks.for_target(want)
   if not path then
@@ -244,11 +260,12 @@ local function jdk_prefix(p_type, root)
     )
     return "", java_major()
   end
-  return string.format('export JAVA_HOME=%s && export PATH="$JAVA_HOME/bin:$PATH" && ', vim.fn.shellescape(path)), major
+  return jdk_env(path), major
 end
 
 -- Shell command to run a Java file ==> Maven | Gradle | plain. Returns
--- cmd, kind ("Maven" | "Gradle" | "Plain"), jdk (major it runs on, or nil), or
+-- cmd, kind ("Maven" | "Gradle" | "Plain"), jdk (major it runs on, or nil),
+-- resolve (Maven: async jdtls fast path, see util/runner_jdtls.lua), or
 -- nil + reason when there is nothing to run, or nil + picker of classes to pick
 -- from. `args_str`, `row` (cursor, 0-based) and `main` (picked class) are optional.
 local function java_run_cmd(file, dir, args_str, row, main)
@@ -280,17 +297,26 @@ local function java_run_cmd(file, dir, args_str, row, main)
 
   local arg_s = has_args and (" " .. args_str) or ""
   if p_type == "maven" then
-    -- exec:java uses the project classpath (dependencies included) and needs no plugin in the pom
+    -- Fallback when jdtls can't: exec:java uses the project classpath
+    -- (dependencies included) and needs no plugin in the pom. The wrapper
+    -- wins, like ./gradlew below; it can sit in a parent (multi-module).
     local prefix, jdk = jdk_prefix(p_type, p_root)
+    local wrapper = vim.fs.root(p_root, "mvnw")
+    local mvn = wrapper and vim.fn.executable(wrapper .. "/mvnw") == 1 and sh(wrapper .. "/mvnw") or "mvn"
     return string.format(
-      "%scd %s && mvn -q compile exec:java -Dexec.mainClass=%s%s",
+      "%scd %s && %s -q compile exec:java -Dexec.mainClass=%s%s",
       prefix,
       sh(p_root),
+      mvn,
       sh(main),
       has_args and (" -Dexec.args=" .. sh(args_str)) or ""
     ),
       "Maven",
-      jdk
+      jdk,
+      function(done)
+        local o = { root = p_root, main = main, args = arg_s, prefix = prefix }
+        require("util.runner_jdtls").maven_cmd(o, done)
+      end
   elseif p_type == "gradle" then
     local gradle = vim.fn.executable(p_root .. "/gradlew") == 1 and "./gradlew" or "gradle"
     local prefix, jdk = jdk_prefix(p_type, p_root)
@@ -317,17 +343,19 @@ local function java_run_cmd(file, dir, args_str, row, main)
       jdk
   end
 
-  -- Plain Java. JDK 22+ runs several source files directly (no .class files),
-  -- but starts the file's first class: only safe when main lives in the class
-  -- named like the file. Otherwise compile into a temp dir, with the file's
-  -- folder as sourcepath.
-  local major = java_major()
+  -- Plain Java, on the project's JDK (.sdkmanrc or SDKMAN's current: the
+  -- level jdtls checks it against). JDK 22+ runs several source files
+  -- directly (no .class files), but starts the file's first class: only safe
+  -- when main lives in the class named like the file. Otherwise compile into
+  -- a temp dir, with the file's folder as sourcepath.
+  local prefix, major = project_prefix(dir)
   local in_file_class = main:match("[%w_$]+$") == vim.fn.fnamemodify(main_file, ":t:r")
   if major and major >= 22 and in_file_class then
-    return string.format("java %s%s", sh(main_file), arg_s), "Plain", major
+    return string.format("%sjava %s%s", prefix, sh(main_file), arg_s), "Plain", major
   end
   return string.format(
-    'out=$(mktemp -d) && javac -d "$out" -sourcepath %s %s && java -cp "$out" %s%s',
+    '%sout=$(mktemp -d) && javac -d "$out" -sourcepath %s %s && java -cp "$out" %s%s',
+    prefix,
     sh(vim.fn.fnamemodify(main_file, ":h")),
     sh(main_file),
     sh(main),
@@ -350,7 +378,8 @@ local js_runtime = "node"
 
 -- What to run for a file ==> by extension. Returns a spec { cmd, kind (Java:
 -- "Maven" | "Gradle" | "Plain"; JS: what runs, e.g. "pnpm run dev"), jdk (Java
--- major), shown (banner name, the file when nil), slot (util/runner_procs.lua),
+-- major), resolve (optional async faster cmd, falls back to cmd), shown
+-- (banner name, the file when nil), slot (util/runner_procs.lua),
 -- memo + key (where the memory keeps its args) }; or nil + reason + hint; or nil + picker { prompt,
 -- items, format } whose choice comes back as `pick`. `args_str` is optional and
 -- reaches the program as typed (not escaped).
@@ -490,12 +519,12 @@ local function build_cmd(file, args_str, row, pick)
       "Supported: " .. table.concat(supported, ", ")
   end
 
-  local cmd, kind, jdk = runner()
+  local cmd, kind, jdk, resolve = runner()
   if type(cmd) ~= "string" then
     return cmd, kind, jdk -- Node spec, picker or error: already in shape
   end
   -- Every other language shares the "run" slot: a new run replaces the last one
-  return { cmd = cmd, kind = kind, jdk = jdk, slot = "run", memo = file, key = "file" }
+  return { cmd = cmd, kind = kind, jdk = jdk, resolve = resolve, slot = "run", memo = file, key = "file" }
 end
 
 -- Current buffer's file, saved first ==> nil when it is not on disk
@@ -564,26 +593,40 @@ local function run_file(file, opts)
   elseif opts.args then
     memory.set(spec.memo, "args", spec.key, opts.args)
   end
-  local label = spec.shown or (name .. "." .. ext)
-  local project = spec.memo == file and vim.fn.fnamemodify(file, ":h") or spec.memo
-  procs.start(spec.slot, {
-    cmd = with_banner(spec.cmd, label, opts.args_shown or opts.args),
-    label = label,
-    project = vim.fn.fnamemodify(project, ":t"),
-    win = {
-      position = "float",
-      width = 0.9,
-      height = 0.8,
-      border = "rounded",
-      title = " "
-        .. ext:upper()
-        .. (spec.jdk and (" " .. spec.jdk) or "")
-        .. (spec.kind and (" · " .. spec.kind) or "")
-        .. ((opts.args and opts.args ~= "") and " Run + Args" or " Run"),
-      title_pos = "center",
-      backdrop = false,
-    },
-  })
+  local function launch()
+    local label = spec.shown or (name .. "." .. ext)
+    local project = spec.memo == file and vim.fn.fnamemodify(file, ":h") or spec.memo
+    procs.start(spec.slot, {
+      cmd = with_banner(spec.cmd, label, opts.args_shown or opts.args),
+      label = label,
+      project = vim.fn.fnamemodify(project, ":t"),
+      win = {
+        position = "float",
+        width = 0.9,
+        height = 0.8,
+        border = "rounded",
+        title = " "
+          .. ext:upper()
+          .. (spec.jdk and (" " .. spec.jdk) or "")
+          .. (spec.kind and (" · " .. spec.kind) or "")
+          .. ((opts.args and opts.args ~= "") and " Run + Args" or " Run"),
+        title_pos = "center",
+        backdrop = false,
+      },
+    })
+  end
+  if not spec.resolve then
+    return launch()
+  end
+  -- Maven ==> jdtls's classpath when it can (util/runner_jdtls.lua), else mvn
+  spec.resolve(function(cmd, why, quiet)
+    if cmd then
+      spec.cmd, spec.kind = cmd, "jdtls"
+    elseif not quiet then
+      vim.notify(why .. ": running with Maven", vim.log.levels.INFO, { title = "Run System" })
+    end
+    launch()
+  end)
 end
 
 -- <leader>rr ==> run the current file

@@ -3,12 +3,21 @@
 -- editor and F5 compile with the same JDK.
 local M = {}
 
+local SDK_JAVA = vim.fn.expand("~") .. "/.sdkman/candidates/java"
+
+-- Major version of a JDK folder (8, 17, 25...) ==> from its `release` file
+local function major_of(real)
+  local ok, lines = pcall(vim.fn.readfile, real .. "/release")
+  local v = ok and table.concat(lines, "\n"):match('JAVA_VERSION="([^"]+)"')
+  return v and tonumber(v:match("^1%.(%d+)") or v:match("^(%d+)"))
+end
+
 -- Major => path of each JDK with javac. Symlinks are resolved to avoid
 -- duplicates (current, default-java, java-1.25.0-...). SDKMAN goes first, so
 -- if the same major version is in both places, SDKMAN's wins.
 local function installed()
   local roots = {
-    vim.fn.expand("~") .. "/.sdkman/candidates/java/*",
+    SDK_JAVA .. "/*",
     "/usr/lib/jvm/*",
   }
   local by_major, seen = {}, {}
@@ -18,9 +27,8 @@ local function installed()
       -- requires javac: a bare JRE can't compile
       if real and not seen[real] and vim.fn.executable(real .. "/bin/javac") == 1 then
         seen[real] = true
-        local ok, lines = pcall(vim.fn.readfile, real .. "/release")
-        local v = ok and table.concat(lines, "\n"):match('JAVA_VERSION="([^"]+)"')
-        local major = v and (v:match("^1%.(%d+)") or v:match("^(%d+)"))
+        local major = major_of(real)
+        major = major and tostring(major)
         if major and not by_major[major] then
           by_major[major] = real
         end
@@ -114,6 +122,66 @@ function M.for_target(major)
     end
   end
   return best_path, best_major
+end
+
+-- JDK of a project whose build doesn't pin one (plain Java, or a pom without
+-- a release) ==> path, major. The `.sdkmanrc` above `dir` (java=ID, SDKMAN's
+-- per-project pin), else SDKMAN's `current`; nil if neither (then the
+-- terminal's `java`). Before this, jdtls checked plain files against the JDK
+-- it runs on (25) while F5 ran the terminal's (17): code that only compiles
+-- on 21+ showed no error and failed on F5.
+local warned = {}
+function M.project_jdk(dir)
+  local rc = vim.fs.root(dir, ".sdkmanrc")
+  local id
+  for _, line in ipairs(rc and vim.fn.readfile(rc .. "/.sdkmanrc") or {}) do
+    id = id or line:match("^%s*java%s*=%s*(%S+)")
+  end
+  if id then
+    local real = vim.uv.fs_realpath(SDK_JAVA .. "/" .. id)
+    if real and vim.fn.executable(real .. "/bin/java") == 1 then
+      return real, major_of(real)
+    end
+    if not warned[id] then
+      warned[id] = true
+      vim.notify(
+        ("%s/.sdkmanrc asks for java %s, not installed: sdk install java %s"):format(rc, id, id),
+        vim.log.levels.WARN,
+        { title = "Java" }
+      )
+    end
+  end
+  local current = vim.uv.fs_realpath(SDK_JAVA .. "/current")
+  if current then
+    return current, major_of(current)
+  end
+end
+
+-- jdtls root of a project with no build file ==> the nearest folder with a
+-- `.sdkmanrc` or `.git`, else the file's folder. Without it nvim-jdtls fell
+-- back to the cwd and jdtls.py named the workspace after the cwd's basename.
+function M.plain_root(file)
+  return vim.fs.root(file, { ".sdkmanrc", ".git" }) or vim.fs.dirname(file)
+end
+
+-- Runtimes for the jdtls of `root` ==> discover() with the project's JDK
+-- (project_jdk) as the default: that is the level jdtls checks plain files
+-- against, and the JDK F5 runs them with.
+function M.runtimes(root)
+  local list = M.discover()
+  local path, major = M.project_jdk(root)
+  if not (path and major) then
+    return list
+  end
+  local name = major == 8 and "JavaSE-1.8" or ("JavaSE-" .. major)
+  for _, r in ipairs(list) do
+    if r.name == name then
+      r.path, r.default = path, true
+      return list
+    end
+  end
+  table.insert(list, { name = name, path = path, default = true })
+  return list
 end
 
 return M
