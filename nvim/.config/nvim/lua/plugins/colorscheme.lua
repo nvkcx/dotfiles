@@ -173,6 +173,14 @@ return {
     end,
   },
 
+  -- LazyVim's startup colorscheme: its default (tokyonight) was loaded and
+  -- painted first, only to be replaced by auto-dark-mode right after. Nord
+  -- dark is the same baseline auto-dark-mode starts from.
+  { "LazyVim/LazyVim", opts = { colorscheme = "nord" } },
+  -- LazyVim's bundled themes: never used, not even downloaded anymore
+  { "folke/tokyonight.nvim", enabled = false },
+  { "catppuccin/nvim", name = "catppuccin", enabled = false },
+
   -- dark theme (light one: colors/nord-snow-storm.lua)
   {
     "gbprod/nord.nvim",
