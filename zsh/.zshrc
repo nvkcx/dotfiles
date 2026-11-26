@@ -213,6 +213,13 @@ zstyle ':fzf-tab:complete:z:*' fzf-preview \
 
 zstyle ':fzf-tab:complete:systemctl:*' disabled-on any
 
+# ssh/scp hosts come already ordered (online, offline by last seen, local):
+# don't let completion re-sort them alphabetically
+zstyle ':completion:*:(ssh|scp):*' sort false
+
+# ssh/scp hosts left out of completion (the ssh entry stays: `ssh enrk-mac` works)
+zstyle ':nivek:ssh-hosts' hide enrk-mac
+
 # fzf colors (also what fzf-tab shows). Without this fzf falls back to its
 # default ANSI palette: red pointer and a black selected row, which looked
 # fine on Nord dark but heavy on the light theme. Only palette indexes here,
