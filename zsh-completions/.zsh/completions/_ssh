@@ -10,9 +10,13 @@
 # there's no tailscale or active tailnet, only loose + manual are offered.
 #   With -c, emits "class<TAB>name" (class = loose | manual | tailnet) instead of
 #   just the name — used by _ssh_hosts_complete to split online/offline/manual.
+# Hosts listed in `zstyle ':nivek:ssh-hosts' hide <host>...` (.zshrc) are left out of
+# completion only: their Host entry stays, so typing the full name still works.
 _ssh_host_list() {
   local classified=0
   [[ "${1:-}" == -c ]] && classified=1
+  local -a hide
+  zstyle -a ':nivek:ssh-hosts' hide hide
 
   local cur=""
   (( $+commands[tailscale] )) && \
@@ -23,7 +27,7 @@ _ssh_host_list() {
   [[ -f ~/.ssh/config.local ]] && cfgs+=(~/.ssh/config.local)
   (( ${#cfgs} )) || return
 
-  awk -v cur="$cur" -v classified="$classified" '
+  awk -v cur="$cur" -v classified="$classified" -v hide=" ${hide[*]} " '
     FNR==1 { inman=0; gid="" }
     /^# >>> dotfiles:ssh-hosts/ { inman=1; gid=""; next }
     /^# <<< dotfiles:ssh-hosts/ { inman=0; gid=""; next }
@@ -32,63 +36,105 @@ _ssh_host_list() {
       cls = (gid=="" ? "loose" : (gid=="manual" ? "manual" : \
             ((cur!="" && gid==("tailnet:" cur)) ? "tailnet" : "")))
       if (cls=="") next
-      for (i=2; i<=NF; i++) if ($i !~ /[*?]/) {
+      for (i=2; i<=NF; i++) if ($i !~ /[*?]/ && index(hide, " " $i " ")==0) {
         if (classified) print cls "\t" $i; else print $i
       }
     }
   ' "${cfgs[@]}" 2>/dev/null
 }
 
-# Completion action for ssh hosts: classifies the active tailnet's hosts into
-# online/offline (via `tailscale status`) and offers them as one ordered list —
-# online (alpha) first, then offline (alpha), then manual/local (alpha) — each
-# labelled. Manual/loose hosts are always shown and never reordered among groups.
+# Completion action for ssh hosts: one `tailscale status --json` call gives,
+# per mesh node, online state, OS, first tag and last-seen. Offered as one
+# ordered list — online (alpha), offline (most recently seen first), then
+# manual/local (alpha) — each row: status dot, OS icon, name, tag, state
+# ("online" or how long ago it was seen). Manual/loose hosts are always shown.
+# Colors: fzf-tab can't map a picked row back to its host if the row has ANSI
+# codes in it, so each state is its own group and fzf-tab colors whole groups
+# (group-colors, palette indexes so they follow the kitty theme). Bonus: the
+# '<' / '>' switch-group keys jump between online / offline / local.
 _ssh_hosts_complete() {
   # Declare every local once (re-declaring an existing local makes zsh print it).
-  local -A online cls_of
-  local -a online_h offline_h other_h cands disp
-  local nm st cls h lbl w=0
+  local -A on os tag ago cls_of
+  local -a online_h offline_h other_h cands d_on d_off d_oth gcol
+  local nm o s t a cls h lbl w=0 tw=0 when
 
-  if (( $+commands[tailscale] )); then
-    while IFS=$'\t' read -r nm st; do
-      online[$nm]=$st
-    done < <(tailscale status 2>/dev/null \
-      | awk '$1 ~ /^100\./ {print $2"\t"(index($0,"offline") ? "offline" : "online")}')
+  if (( $+commands[tailscale] && $+commands[jq] )); then
+    while IFS=$'\t' read -r nm o s t a; do
+      on[$nm]=$o os[$nm]=$s tag[$nm]=$t ago[$nm]=$a
+    done < <(tailscale status --json 2>/dev/null | jq -r '
+      ([.Self] + [(.Peer // {})[]])[] | select(.DNSName != null and .DNSName != "")
+      | [(.DNSName | split(".")[0]), (if .Online then 1 else 0 end), .OS,
+         ((.Tags // [])[0] // "" | sub("^tag:"; "")),
+         (if (.LastSeen // "0001" | startswith("0001")) then -1
+          else (now - (.LastSeen | sub("\\.[0-9]+"; "") | fromdateiso8601) | floor) end)]
+      | @tsv' 2>/dev/null)
   fi
 
   while IFS=$'\t' read -r cls nm; do
     [[ -z "$nm" ]] && continue
     cls_of[$nm]=$cls
     if [[ "$cls" == tailnet ]]; then
-      if [[ "${online[$nm]:-offline}" == online ]]; then
-        online_h+=("$nm")
-      else
-        offline_h+=("$nm")
-      fi
+      if [[ "${on[$nm]:-0}" == 1 ]]; then online_h+=("$nm"); else offline_h+=("$nm"); fi
     else
       other_h+=("$nm")
     fi
   done < <(_ssh_host_list -c)
 
   online_h=(${(o)online_h})
-  offline_h=(${(o)offline_h})
+  # offline: most recently seen first (unknown last-seen goes last)
+  offline_h=(${(f)"$(for h in $offline_h; do
+    a=${ago[$h]:--1}; (( a < 0 )) && a=999999999; print -r -- "$a $h"; done \
+    | sort -n | cut -d' ' -f2)"})
   other_h=(${(o)other_h})
 
   cands=($online_h $offline_h $other_h)
   (( ${#cands} )) || return
 
-  # Pad names so the status column lines up in the fzf menu.
-  for h in $cands; do (( ${#h} > w )) && w=${#h}; done
-
-  for h in $online_h;  do disp+=("${(r:w:)h}   online"); done
-  for h in $offline_h; do disp+=("${(r:w:)h}   offline"); done
-  for h in $other_h; do
-    lbl=manual; [[ "${cls_of[$h]}" == loose ]] && lbl=local
-    disp+=("${(r:w:)h}   $lbl")
+  # Pad name and tag so the columns line up in the fzf menu.
+  for h in $cands; do
+    (( ${#h} > w )) && w=${#h}
+    (( ${#tag[$h]} > tw )) && tw=${#tag[$h]}
   done
 
-  # -V: unsorted group -> keep our online/offline/manual order in the fzf menu.
-  compadd -V ssh-hosts -d disp -a cands
+  _ssh_os_icon() {
+    case ${(L)1} in
+      linux) print -n $'' ;; windows) print -n $'' ;;
+      macos) print -n $'' ;; android) print -n $'' ;;
+      ios)   print -n $'' ;; *) print -n $'' ;;
+    esac
+  }
+  _ssh_ago() {
+    local n=$1
+    if (( n < 0 )); then print -n 'offline'
+    elif (( n < 60 )); then print -n 'hace un momento'
+    elif (( n < 3600 )); then print -n "hace $(( n / 60 ))m"
+    elif (( n < 86400 )); then print -n "hace $(( n / 3600 ))h"
+    else print -n "hace $(( n / 86400 ))d"; fi
+  }
+
+  for h in $online_h; do
+    d_on+=("● $(_ssh_os_icon ${os[$h]}) ${(r:w:)h}  ${(r:tw:)tag[$h]}  online")
+  done
+  for h in $offline_h; do
+    when=$(_ssh_ago ${ago[$h]:--1})
+    d_off+=("○ $(_ssh_os_icon ${os[$h]}) ${(r:w:)h}  ${(r:tw:)tag[$h]}  ${when}")
+  done
+  for h in $other_h; do
+    lbl=manual; [[ "${cls_of[$h]}" == loose ]] && lbl=local
+    d_oth+=("· $(_ssh_os_icon) ${(r:w:)h}  ${(r:tw:)}  ${lbl}")
+  done
+
+  # One color per non-empty group, in the order they're added (green, gray, default).
+  (( ${#online_h} ))  && gcol+=($'\e[32m')
+  (( ${#offline_h} )) && gcol+=($'\e[90m')
+  (( ${#other_h} ))   && gcol+=($'\e[39m')
+  zstyle ':fzf-tab:complete:(ssh|scp):*' group-colors $gcol
+  zstyle ':fzf-tab:complete:(ssh|scp):*' show-group quiet
+
+  # -V: unsorted groups -> keep our order inside each one.
+  (( ${#online_h} ))  && compadd -V ssh-online  -X online  -d d_on  -a online_h
+  (( ${#offline_h} )) && compadd -V ssh-offline -X offline -d d_off -a offline_h
+  (( ${#other_h} ))   && compadd -V ssh-local   -X local   -d d_oth -a other_h
 }
 
 case "$service" in
