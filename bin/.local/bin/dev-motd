@@ -134,17 +134,21 @@ ensure_toilet() {
 ask_animation() {
   local cur=$1 default_no=--defaultno
   [[ $cur == splash ]] && default_no=""
-  local text="Turn on the animated MOTD splash?\n\nOn an SSH login the hostname banner shows centered in a night scene (an aurora swaying over it, twinkling stars, sea waves rolling along the bottom) until you press any key; then the usual MOTD.\n\nNo = the usual static MOTD."
+  local text="Turn on the animated MOTD splash?\n\nOn an SSH login the hostname banner shows centered in a small animated scene (you pick it next) until you press any key; then the usual MOTD.\n\nNo = the usual static MOTD."
   if command -v dialog &>/dev/null; then
     # Called as $(ask_animation): stdout is the capture, so dialog draws on the tty.
+    # Only Yes (0) or No (1) change it: an error or Esc keeps the current one
+    # (and without /dev/tty the redirection itself would fail with 1).
+    local rc=0
+    { : >/dev/tty; } 2>/dev/null || rc=2
     # shellcheck disable=SC2086 # $default_no is empty or one flag
-    if dialog --clear --colors --title " MOTD animation " $default_no --yesno "$text" 13 64 >/dev/tty; then
-      clear >/dev/tty
-      echo splash
-    else
-      clear >/dev/tty
-      echo off
-    fi
+    ((rc)) || dialog --clear --colors --title " MOTD animation " $default_no --yesno "$text" 12 64 >/dev/tty || rc=$?
+    clear >/dev/tty 2>/dev/null
+    case $rc in
+      0) echo splash ;;
+      1) echo off ;;
+      *) if [[ $cur == splash ]]; then echo splash; else echo off; fi ;;
+    esac
     return
   fi
   local r="" hint="[y/N]"
@@ -200,14 +204,17 @@ ask_transition() {
   [[ $cur == on ]] && default_no="" hint="[Y/n]"
   local text="Settle the splash into the MOTD after the key?\n\nA quick (~0.25 s) settle, each scene its own way (the sea drains, the moon sets...), the letters go still.\n\nNo = the splash just closes."
   if command -v dialog &>/dev/null; then
+    # Only Yes (0) or No (1) change it: an error or Esc keeps the current one.
+    local rc=0
+    { : >/dev/tty; } 2>/dev/null || rc=2
     # shellcheck disable=SC2086 # $default_no is empty or one flag
-    if dialog --clear --title " MOTD transition " $default_no --yesno "$text" 11 64 >/dev/tty; then
-      clear >/dev/tty
-      echo on
-    else
-      clear >/dev/tty
-      echo off
-    fi
+    ((rc)) || dialog --clear --title " MOTD transition " $default_no --yesno "$text" 11 64 >/dev/tty || rc=$?
+    clear >/dev/tty 2>/dev/null
+    case $rc in
+      0) echo on ;;
+      1) echo off ;;
+      *) if [[ $cur == on ]]; then echo on; else echo off; fi ;;
+    esac
     return
   fi
   printf '%b %s ' "${text//\\n/ }" "$hint" >&2
@@ -273,6 +280,12 @@ do_install() { # uses WANT / WANT_NAME (+ WANT_NAME_SET) from the flags
   local interactive=true mesh
   [[ -f $src ]] || die "Source not found: $src"
   [[ ${NONINTERACTIVE:-false} == true || ! -t 0 || ! -t 1 ]] && interactive=false
+  # A pty without a controlling terminal (e.g. a command over Tailscale SSH):
+  # dialog can't open /dev/tty, so don't ask; keep the current settings.
+  if [[ $interactive == true ]] && ! { : >/dev/tty; } 2>/dev/null; then
+    interactive=false
+    skip "No controlling terminal (/dev/tty): not asking, keeping the current settings"
+  fi
   ensure_toilet
 
   read_conf
