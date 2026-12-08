@@ -702,9 +702,21 @@ body() {
   p "${C_SEP}${SEP}"
 }
 
+# With the splash, the static MOTD is built behind it, in a process
+# substitution (a pipe holds it, it fits), and printed in one write the moment
+# the key is pressed, instead of line by line (each line forks a few commands:
+# ~40-100 ms on a server, ~350 ms on a slow VM). That child ignores SIGINT, or a
+# Ctrl+C on the splash would cut it short. Without the splash it prints line by
+# line as before.
 if [[ $MOTD_ANIMATION == splash && ${NIVEK_MOTD_ANIM:-1} != 0 ]]; then
+  exec {motd_fd}< <(
+    trap '' INT
+    body
+  )
   splash
+  printf '\n%s\n' "$(cat <&"$motd_fd")"
+  exec {motd_fd}<&-
+else
+  echo
+  body
 fi
-
-echo
-body
