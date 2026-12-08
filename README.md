@@ -131,7 +131,10 @@ name). It needs two different non-stow mechanisms instead:
   inside a scene (`MOTD_SCENE`, a menu in `dev-motd`): `simple` (just the
   banner, the default), `stars`, `sea`, `mountains`, `lighthouse`, `mesh`
   (packets crossing a honeycomb net), `moon` (today's phase, shooting stars)
-  or `icebergs`. It runs until
+  or `icebergs`; or several that take turns (`MOTD_SCENE=sea,moon,mesh`,
+  `MOTD_ROTATE=random` never repeats the last one, `cycle` goes in order one
+  per login, `daily` shows one a day; the last one shown is kept per user in
+  `~/.cache/nivek-motd/last-scene`). It runs until
   any key (the key only dismisses it); with `MOTD_TRANSITION=on` the scene then
   settles its own way in ~0.25 s (the sea drains, the moon sets...) before the
   usual MOTD. The frames come from one awk coprocess (gawk, or mawk in
@@ -142,11 +145,14 @@ name). It needs two different non-stow mechanisms instead:
   default `ip-172-31-18-47`; the MOTD's Host line keeps the real hostname.
   `toilet` (it draws the banner) is installed with apt if missing.
   `bootstrap --all` doesn't ask (keeps the current settings: off and the
-  hostname on a first install). `dev-motd --animation=on|off --scene=NAME
-  --transition=on|off --name=TEXT` changes them without asking, `--status`
+  hostname on a first install). `dev-motd --animation=on|off --scene=LIST
+  --rotate=MODE --transition=on|off --name=TEXT` changes them without asking
+  (interactively it asks for one scene or a mode, then a checklist of scenes,
+  all ticked the first time), `--status`
   shows them and the drift against the repo, `--remove` undoes everything,
   `NIVEK_MOTD_ANIM=0` skips the splash for one login, and `NIVEK_MOTD_SCENE` /
-  `NIVEK_MOTD_TRANSITION` override the settings for a try.
+  `NIVEK_MOTD_ROTATE` / `NIVEK_MOTD_TRANSITION` override the settings for a
+  try.
 - Background jobs (`system/services/`, `system/timers/`) are installed as
   systemd `--user` units by `dev-services` (bootstrap menu option 15) — see
   [Background services](#background-services-systemd---user).
