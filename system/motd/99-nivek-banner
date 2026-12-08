@@ -324,22 +324,39 @@ function stars(   i, p) {
 # Settling drains it.
 function seaF(x, k) { return (seaH * 8 * 0.45 + seaA * (0.5 * sin(0.13 * x - 0.9 * k) + 0.3 * sin(0.29 * x + 0.6 * k) + 0.2 * sin(0.05 * x - 0.35 * k))) * fade }
 function seaB(x, k) { return (seaH * 8 * 0.62 + seaA * 0.5 * (0.6 * sin(0.09 * x + 0.5 * k) + 0.4 * sin(0.21 * x - 0.4 * k))) * fade }
-function sea(   x, y, hf, hb, sc, lo, dep, e, k) {
+# Inside the water two more curves split it in bands: a light crest (color6)
+# that follows the surface with its own ripple, then color4, then the deep
+# color12 over a slow, low swell. Every boundary is drawn to the eighth (lower
+# part fg, upper part bg), so the bands roll with the waves instead of jumping
+# a whole row at a time.
+function seaC(h, x) {
+  if (h < D2[x]) return 12
+  if (h < D1[x]) return 4
+  if (h < HF[x]) return 6
+  if (h < HB[x]) return 12
+  return -1
+}
+function sea(   x, y, k, lo, cb, ct, b, e) {
   k = t * (SC == 3 ? 0.25 : 0.15)
   for (x = 1; x <= C; x++) {
-    hf = seaF(x, k); hb = seaB(x, k); sc = int((hf - 0.001) / 8)
-    HF[x] = hf
+    HF[x] = seaF(x, k); HB[x] = seaB(x, k)
+    D1[x] = HF[x] - (6 + 5 * (0.5 + 0.5 * sin(0.23 * x + 0.8 * k + 0.5 * sin(0.07 * x - 0.3 * k)))) * fade
+    D2[x] = (seaH * 8 * 0.17 + seaA * 0.45 * (0.6 * sin(0.06 * x - 0.45 * k + 1.3) + 0.4 * sin(0.17 * x + 0.3 * k))) * fade
+    if (D2[x] > D1[x] - 5) D2[x] = D1[x] - 5
     for (y = bandTop; y <= R; y++) {
       lo = (R - y) * 8
-      if (hf > lo) {
-        dep = sc - (R - y); e = int(hf - lo + 0.5)
-        # The swell behind shows through the top of a partial crest cell.
-        if (dep == 0 && e < 8) { put(y, x, EB[e < 1 ? 1 : e], (hb >= lo + 5) ? "38;5;6;48;5;12" : "38;5;6"); continue }
-        put(y, x, "█", dep == 0 ? "38;5;6" : dep <= 2 ? "38;5;4" : "38;5;12")
-      } else if (hb > lo) {
-        e = int(hb - lo + 0.5)
-        if (e >= 1) put(y, x, EB[e > 8 ? 8 : e], "38;5;12")
-      }
+      cb = seaC(lo + 0.5, x); ct = seaC(lo + 7.5, x)
+      if (cb == ct) { if (cb >= 0) put(y, x, "█", "38;5;" cb); continue }
+      if (cb < 0) continue
+      # Where the bottom color ends inside this cell.
+      b = (cb == 12 && D2[x] > lo) ? D2[x] : (cb == 4) ? D1[x] : (cb == 6) ? HF[x] : HB[x]
+      e = int(b - lo + 0.5)
+      # The color just over that boundary, not the cell's top: with three in
+      # one cell (crest, swell, sky) the top one would leave a hole of sky.
+      ct = seaC(b + 0.5, x)
+      if (e < 1) { if (ct >= 0) put(y, x, "█", "38;5;" ct); continue }
+      if (e >= 8) { put(y, x, "█", "38;5;" cb); continue }
+      put(y, x, EB[e], "38;5;" cb (ct >= 0 ? ";48;5;" ct : ""))
     }
   }
 }
