@@ -29,12 +29,21 @@ cutv() {
 # Options from /etc/default/nivek-motd, written by dev-motd (NIVEK_MOTD_CONF
 # overrides the path, for tests). Read as KEY=value lines, never sourced.
 #   MOTD_ANIMATION=splash|off   the animated splash (see splash() below)
+#   MOTD_SCENE=<name|1-8>       the splash's scene: simple, stars, sea,
+#                               mountains, lighthouse, mesh, moon, icebergs
+#                               (default simple)
+#   MOTD_TRANSITION=on|off      on a key, a quick settle into the MOTD
+#                               (default off: the splash just closes)
 #   MOTD_NAME=<text>            name for the banner when the hostname isn't a
 #                               good one and can't be changed (e.g. a cloud
 #                               default like ip-172-31-18-47); empty = hostname.
 #                               The Host line below always shows the real one.
-# NIVEK_MOTD_ANIM=0 turns the splash off for one run.
+# NIVEK_MOTD_ANIM=0 turns the splash off for one run. For tests:
+# NIVEK_MOTD_SCENE / NIVEK_MOTD_TRANSITION override the two settings and
+# NIVEK_MOTD_HINT replaces "press any key".
 MOTD_ANIMATION=off
+MOTD_SCENE=simple
+MOTD_TRANSITION=off
 MOTD_NAME=""
 CONF=${NIVEK_MOTD_CONF:-/etc/default/nivek-motd}
 if [[ -r $CONF ]]; then
@@ -42,10 +51,14 @@ if [[ -r $CONF ]]; then
     val=${val#[\"\']} val=${val%[\"\']}
     case $key in
       MOTD_ANIMATION) MOTD_ANIMATION=${val// /} ;;
+      MOTD_SCENE) MOTD_SCENE=${val// /} ;;
+      MOTD_TRANSITION) MOTD_TRANSITION=${val// /} ;;
       MOTD_NAME) MOTD_NAME=$val ;;
     esac
   done <"$CONF"
 fi
+MOTD_SCENE=${NIVEK_MOTD_SCENE:-$MOTD_SCENE}
+MOTD_TRANSITION=${NIVEK_MOTD_TRANSITION:-$MOTD_TRANSITION}
 BANNER_NAME=${MOTD_NAME:-$HOST}
 
 if command -v toilet >/dev/null 2>&1; then
@@ -60,121 +73,571 @@ p() { echo -e "${PAD}$*${RESET}"; }
 # Splash (opt-in: MOTD_ANIMATION=splash in /etc/default/nivek-motd, which
 # dev-motd writes after asking; off by default). On a real terminal, i.e. the
 # SSH login where zsh/.zshrc prints the MOTD (pam_motd writes it to a file and
-# never gets here), the banner sits centered on the alternate screen while a
-# Nord aurora drifts over its letters: waves of the terminal's palette blues
-# (color12 base, color4 / color6 / color14 crests; the "░" fill faint), so it
-# follows the dark/light theme on its own. The first key makes it settle: the
-# waves fade into plain color12, which is how the static MOTD below looks, then
-# the alternate screen closes and the normal screen is back as it was.
-# Any key (Ctrl+C too) only dismisses it: nothing typed reaches the prompt.
-# Returns 1 (no splash) when it can't run or the banner doesn't fit.
+# never gets here), the banner sits centered on the alternate screen, with a
+# Nord-blue wave drifting over its letters, inside a scene (MOTD_SCENE):
+#   1 simple      just the banner
+#   2 stars       twinkling stars
+#   3 sea         stars, and two layers of waves rolling along the bottom
+#   4 mountains   stars, three ridges of peaks, snow on the far ones
+#   5 lighthouse  stars, a calm sea, a lighthouse whose beam sweeps the night
+#   6 mesh        a fixed honeycomb net; packets travel it, lighting links
+#   7 moon        the moon in today's phase (at least a crescent), a halo that
+#                 breathes, stars, now and then a shooting star
+#   8 icebergs    icebergs bobbing and drifting on a calm sea, under stars
+# All palette slots (the moon's lit side is the terminal's text color), so it
+# follows the dark/light theme on its own. It runs until a key (Ctrl+C too),
+# which only dismisses it: nothing typed reaches the prompt. With
+# MOTD_TRANSITION=on the key starts a ~0.25 s settle first, each scene its
+# own way (stars go out, the sea drains, the ridges and icebergs sink, the beam
+# folds into the lamp, the net goes dark from the edges in, the moon sets)
+# while the letters go plain color12, which is how the
+# static MOTD looks.
+# Bash only reads keys and ticks: the frames come from one awk process (a
+# coproc: gawk, or mawk in interactive mode), which keeps the last frame and
+# writes only the cells that changed. Returns 1 (no splash) when it can't run
+# or the banner doesn't fit.
 splash() {
   # Characters, not bytes: the SSH client's locale may not exist here.
   local LC_ALL=C.UTF-8
-  local -a art=() ch=() rowoff=() rowlen=() rowx=()
-  local -a sint=(50 55 60 65 69 74 78 82 85 89 92 94 96 98 99 100 100 100 99 98
-    96 94 92 89 85 82 78 74 69 65 60 55 50 45 40 35 31 26 22 18 15 11 8 6 4 2 1 0
-    0 0 1 2 4 6 8 11 15 18 22 26 31 35 40 45)
-  local line x r t=0 rows=0 cols=0 top=1 maxw=0 nrows=0 out key code prev
-  local inten settle=-1 done=0 resized=1 cc=0 tty winch hint="press any key" tick=0.08
+  local -a art=()
+  local line x s data="" rows cols maxw=0 nrows=0 key got_int=0 resized=0 settle=-1
+  local done=0 tty winch tick=0.08 out fdw prog sc hint=${NIVEK_MOTD_HINT:-press any key}
   [[ -t 0 && -t 1 && ${TERM:-dumb} != dumb ]] || return 1
+  # mawk (Debian's default awk) reads its input in blocks and would never
+  # answer frame by frame: -W interactive makes it read line by line.
+  local -a awkc=(awk)
+  if command -v gawk >/dev/null 2>&1; then
+    awkc=(gawk)
+  elif command -v mawk >/dev/null 2>&1; then
+    awkc=(mawk -W interactive)
+  fi
+  command -v "${awkc[0]}" >/dev/null 2>&1 || return 1
   while IFS= read -r line; do [[ -n $line ]] && art+=("$line"); done <<<"$ASCII"
   nrows=${#art[@]}
   ((nrows)) || return 1
-  # Every character in an array once (slicing UTF-8 strings every frame is slow).
+  # The banner to awk one character at a time (\001 after each, \002 after
+  # each row): mawk slices bytes, not UTF-8 characters.
   for line in "${art[@]}"; do
     ((${#line} > maxw)) && maxw=${#line}
-    rowoff+=(${#ch[@]}) rowlen+=(${#line})
-    for ((x = 0; x < ${#line}; x++)); do ch+=("${line:x:1}"); done
+    s=""
+    for ((x = 0; x < ${#line}; x++)); do s+="${line:x:1}"$'\001'; done
+    data+="$s"$'\002'
   done
   read -r rows cols < <(stty size 2>/dev/null) || return 1
   ((maxw + 4 <= cols && nrows + 4 <= rows)) || return 1
+  case $MOTD_SCENE in
+    2 | stars) sc=2 ;;
+    3 | sea) sc=3 ;;
+    4 | mountains) sc=4 ;;
+    5 | lighthouse) sc=5 ;;
+    6 | mesh) sc=6 ;;
+    7 | moon) sc=7 ;;
+    8 | icebergs) sc=8 ;;
+    *) sc=1 ;;
+  esac
 
-  layout() {
-    read -r rows cols < <(stty size 2>/dev/null) || return 1
-    ((maxw + 4 <= cols && nrows + 4 <= rows)) || return 1
-    top=$(((rows - nrows - 2) / 2 + 1))
-    rowx=()
-    for ((r = 0; r < nrows; r++)); do rowx+=($(((cols - maxw) / 2 + 1))); done
+  # One frame per "f ROWS COLS SETTLE" line on stdin; the frame goes to stderr
+  # (the terminal), then "k" on stdout says it's drawn.
+  read -r -d '' prog <<'AWK'
+function S(i) { return 50 + 50 * sin(PI2 * i / 64) }
+# A stable pseudo-random 0..1 per pair (dissolve orders, jitter).
+function hsh(a, b,   v) { v = sin(a * 12.9898 + b * 78.233) * 43758.5453; v = v - int(v); return v < 0 ? v + 1 : v }
+function ab(v) { return v < 0 ? -v : v }
+function put(y, x, c, k) { if (y >= 1 && y <= R && x >= 1 && x <= C) { G[y, x] = c; K[y, x] = k } }
+# What a cell already shows behind a new partial glyph: ";48;5;N" from a full
+# block's color or from the background it already had; "" for the sky.
+function under(y, x,   k) {
+  if (!((y, x) in G)) return ""
+  k = K[y, x]
+  if (match(k, /48;5;[0-9]+/)) return ";" substr(k, RSTART, RLENGTH)
+  if (G[y, x] == "█" && match(k, /38;5;[0-9]+/)) return ";4" substr(k, RSTART + 1, RLENGTH - 1)
+  return ""
+}
+BEGIN {
+  PI2 = 6.283185307; E = "\033"; srand()
+  n = split(art, rr, "\002")
+  for (i = 1; i <= n; i++) {
+    if (rr[i] == "") continue
+    nrows++; m = split(rr[i], cs, "\001") - 1
+    rl[nrows] = m
+    for (j = 1; j <= m; j++) A[nrows, j] = cs[j]
+    if (m > maxw) maxw = m
   }
+  # Eighth blocks by index, not substr(): gawk slices characters or bytes by locale.
+  split("▁\001▂\001▃\001▄\001▅\001▆\001▇\001█", EB, "\001")
+  # Moon phase 0..1 (0 new, .5 full) from a known new moon (2000-01-06 18:14 UTC);
+  # drawn as at least a crescent, so there is always a moon to see.
+  mp = (now / 86400 - 10962.7597) / 29.530588; mp = mp - int(mp)
+  ph = mp < 0.13 ? 0.13 : mp > 0.87 ? 0.87 : mp
+  R = 0; C = 0; t = 0
+}
 
-  frame() {
-    local o n c
-    out=$'\e[?2026h'
-    if ((resized)); then
-      layout || {
-        done=1
-        return
+function setup(   i, ns, yy, xx, L, q, r, x, y, j, e, qa, qb) {
+  top = int((R - nrows - 2) / 2) + 1
+  left = int((C - maxw) / 2) + 1
+  hintRow = top + nrows + 1
+  # Bottom band (sea, mountains): never over the hint.
+  bandH = 0
+  if (SC == 3) bandH = int(R * 0.28)
+  if (SC == 5 || SC == 8) bandH = int(R * 0.26)
+  if (SC == 4) bandH = int(R * 0.38)
+  if (bandH && R - bandH <= hintRow) bandH = R - hintRow - 1
+  if (bandH < 3) bandH = 0
+  bandTop = R - bandH + 1
+  seaH = (SC == 3 || SC == 5 || SC == 8) ? bandH : 0
+  seaA = seaH * 8 * (SC == 3 ? 0.3 : 0.12)
+  surfRow = R - int(seaH * 0.45)
+  skyEnd = bandH ? bandTop - 1 : R
+  # Stars: anywhere in the sky but around the banner and the hint.
+  nst = 0; ns = 0
+  if (SC == 2 || SC == 3 || SC == 4 || SC == 5 || SC == 8) ns = int(C * R / 55)
+  if (SC == 7) ns = int(C * R / 80)
+  for (i = 0; i < ns; i++) {
+    yy = 1 + int(rand() * skyEnd); xx = 1 + int(rand() * C)
+    if (yy >= top - 1 && yy <= hintRow && xx >= left - 3 && xx <= left + maxw + 2) continue
+    nst++; SX[nst] = xx; SY[nst] = yy; SP[nst] = rand() * PI2; SV[nst] = 0.06 + rand() * 0.18
+  }
+  # Mountains: three ridges (far, mid, near) with fixed random phases.
+  if (SC == 4) for (L = 1; L <= 3; L++) {
+    MP1[L] = rand() * PI2; MP2[L] = rand() * PI2
+    MK1[L] = 0.07 + rand() * 0.04 + L * 0.015; MK2[L] = 0.17 + rand() * 0.08
+  }
+  # Lighthouse on the right, its rock on the water line.
+  if (SC == 5) { lx = int(C * 0.82); lampRow = surfRow - 6 }
+  # Mesh: a honeycomb cut from a triangular lattice (axial q, r; x = 8q + 4r,
+  # y = 4r; every third node dropped), none around the banner.
+  if (SC == 6) {
+    nn = 0; ne = 0
+    for (i in ID) delete ID[i]
+    for (r = 0; 2 + r * 4 <= R - 1; r++) for (q = -r; 2 + 8 * q + 4 * r <= C - 1; q++) {
+      x = 2 + 8 * q + 4 * r; y = 2 + r * 4
+      if (x < 2 || ((q - r) % 3 + 3) % 3 == 0) continue
+      if (x >= left - 4 && x <= left + maxw + 3 && y >= top - 2 && y <= hintRow + 1) continue
+      nn++; NX[nn] = x; NY[nn] = y; DG[nn] = 0; NG[nn] = -99; ID[q, r] = nn; QQ[nn] = q; RQ[nn] = r
+    }
+    # Edges: right (─), down-right (╲), down-left (╱).
+    for (i = 1; i <= nn; i++) {
+      q = QQ[i]; r = RQ[i]
+      for (e = 1; e <= 3; e++) {
+        qa = (e == 1) ? q + 1 : (e == 2) ? q : q - 1
+        qb = (e == 1) ? r : r + 1
+        if (!((qa, qb) in ID)) continue
+        j = ID[qa, qb]; ne++; EA[ne] = i; EZ[ne] = j; ET[ne] = e; EL[ne] = (e == 1) ? 8 : 4
+        DG[i]++; ADJ[i, DG[i]] = ne; DG[j]++; ADJ[j, DG[j]] = ne
       }
-      out+=$'\e[2J'
-      resized=0
-    fi
-    for ((r = 0; r < nrows; r++)); do
-      o=${rowoff[r]} n=${rowlen[r]} prev=""
-      out+=$'\e['"$((top + r));${rowx[r]}H"
-      for ((x = 0; x < n; x++)); do
-        c=${ch[o + x]}
-        if [[ $c == ' ' ]]; then
-          out+=' '
-          continue
-        elif [[ $c == '░' ]]; then
-          code='2;38;5;12'
-          ((settle >= 3)) && code='38;5;12'
-        else
-          # Two sine waves drifting in opposite directions, shifted per row:
-          # where they add up, the blue brightens.
-          inten=$(((sint[(x * 3 + t * 2 + r * 7) & 63] + sint[(x * 5 - t * 3) & 63]) / 2))
-          # Settling: 3/4, 2/4, 1/4, then plain color12 (the static look).
-          ((settle >= 0)) && inten=$((inten * (3 - (settle > 3 ? 3 : settle)) / 4))
-          if ((inten < 45)); then
-            code='38;5;12'
-          elif ((inten < 65)); then
-            code='38;5;4'
-          elif ((inten < 82)); then
-            code='38;5;6'
-          else code='1;38;5;14'; fi
-        fi
-        [[ $code != "$prev" ]] && out+=$'\e[0;'"${code}m" && prev=$code
-        out+=$c
-      done
-      out+=$'\e[0m'
-    done
-    out+=$'\e['"$((top + nrows + 1));1H"$'\e[2K'
-    if ((settle < 0)); then
-      out+=$'\e['"$((top + nrows + 1));$(((cols - ${#hint}) / 2 + 1))H"$'\e[2;39m'"$hint"$'\e[0m'
-    fi
-    printf '%s' "$out"$'\e[?2026l'
+    }
+    for (i in LIT) delete LIT[i]
+    npk = int(ne / 14); if (npk < 3) npk = 3
+    for (i = 1; i <= npk; i++) { PE[i] = 0 }
+    mx = C / 2; my = R / 2; md = sqrt(mx * mx + 4 * my * my)
+  }
+  # Moon top right (radius in columns; a cell is two square pixels tall).
+  if (SC == 7) {
+    mr = int(R * 0.24); if (mr < 4) mr = 4; if (mr > 9) mr = 9
+    mcx = C - mr - int(C * 0.12); mcy = mr + 4
+    if ((mcy + mr) / 2 + 1 >= top - 1) mr = 0
+    shT = 0
+  }
+  # Icebergs: three, drifting slowly over a calm sea.
+  if (SC == 8) for (i = 1; i <= 3; i++) {
+    IX[i] = C * (0.12 + 0.33 * (i - 1)) + rand() * C * 0.12; IW[i] = 4 + int(rand() * 7)
+    IH[i] = 8 * (2 + rand() * (bandH > 7 ? 3 : 1.5)); IV[i] = (rand() < 0.5 ? -1 : 1) * (0.015 + rand() * 0.02)
+  }
+  for (i in P) delete P[i]
+  printf "%s[0m%s[2J", E, E > "/dev/stderr"
+}
+
+# Stars: dim dot, dot, now and then a ✦. Settling: they go out in random order.
+function stars(   i, p) {
+  for (i = 1; i <= nst; i++) {
+    if (hsh(SX[i], SY[i]) >= fade) continue
+    p = sin(t * SV[i] + SP[i])
+    if (p > 0.93) put(SY[i], SX[i], "✦", "38;5;6")
+    else if (p > 0.15) put(SY[i], SX[i], "·", "38;5;4")
+    else put(SY[i], SX[i], "·", "38;5;8")
+  }
+}
+
+# Sea height in eighths from the bottom row: front waves and the swell behind.
+# Settling drains it.
+function seaF(x, k) { return (seaH * 8 * 0.45 + seaA * (0.5 * sin(0.13 * x - 0.9 * k) + 0.3 * sin(0.29 * x + 0.6 * k) + 0.2 * sin(0.05 * x - 0.35 * k))) * fade }
+function seaB(x, k) { return (seaH * 8 * 0.62 + seaA * 0.5 * (0.6 * sin(0.09 * x + 0.5 * k) + 0.4 * sin(0.21 * x - 0.4 * k))) * fade }
+function sea(   x, y, hf, hb, sc, lo, dep, e, k) {
+  k = t * (SC == 3 ? 0.25 : 0.15)
+  for (x = 1; x <= C; x++) {
+    hf = seaF(x, k); hb = seaB(x, k); sc = int((hf - 0.001) / 8)
+    HF[x] = hf
+    for (y = bandTop; y <= R; y++) {
+      lo = (R - y) * 8
+      if (hf > lo) {
+        dep = sc - (R - y); e = int(hf - lo + 0.5)
+        # The swell behind shows through the top of a partial crest cell.
+        if (dep == 0 && e < 8) { put(y, x, EB[e < 1 ? 1 : e], (hb >= lo + 5) ? "38;5;6;48;5;12" : "38;5;6"); continue }
+        put(y, x, "█", dep == 0 ? "38;5;6" : dep <= 2 ? "38;5;4" : "38;5;12")
+      } else if (hb > lo) {
+        e = int(hb - lo + 0.5)
+        if (e >= 1) put(y, x, EB[e > 8 ? 8 : e], "38;5;12")
+      }
+    }
+  }
+}
+
+# Ridged sines: pointy peaks. Far ridges lighter (color4), near ones darker.
+# Settling: the ridges sink.
+function pk(a,   v) { v = 1 - ab(sin(a)); return v * v }
+function ridge(L, x) {
+  return (bandH * 8 * (L == 1 ? 0.35 : L == 2 ? 0.22 : 0.08) + bandH * 8 * (L == 1 ? 0.62 : L == 2 ? 0.45 : 0.28) * (0.7 * pk(MK1[L] * x + MP1[L]) + 0.3 * pk(MK2[L] * x + MP2[L]))) * fade
+}
+function mountains(   x, y, L, lo, h, e, col, back) {
+  for (L = 1; L <= 3; L++) MB[L] = (L == 1) ? "4" : (L == 2) ? "12" : "8"
+  for (x = 1; x <= C; x++) for (L = 1; L <= 3; L++) MH[L, x] = ridge(L, x)
+  for (x = 1; x <= C; x++) {
+    for (y = bandTop; y <= R; y++) {
+      lo = (R - y) * 8
+      for (L = 3; L >= 1; L--) {
+        h = MH[L, x]
+        if (h <= lo) continue
+        col = MB[L]
+        # Snow on the far peaks.
+        if (L == 1 && h < lo + 8 && h > bandH * 8 * 0.7 * fade) col = "6"
+        e = int(h - lo + 0.5)
+        if (e >= 8) { put(y, x, "█", "38;5;" col); break }
+        # Partial: the ridge behind (if it covers this cell) shows as background.
+        back = ""
+        if (L >= 2 && MH[1, x] >= lo + 5) back = ";48;5;" MB[1]
+        if (L == 3 && MH[2, x] >= lo + 5) back = ";48;5;" MB[2]
+        put(y, x, EB[e < 1 ? 1 : e], "38;5;" col back); break
+      }
+    }
+  }
+}
+
+# Lighthouse: a turning beam (a cone of ░ around a ▒ core, color3), a flash
+# when it faces you, red/frost stripes, a rock on the water line. Settling: the beam folds back into the lamp, which goes out,
+# and the lighthouse goes down with the draining sea.
+function lighthouse(   th, c, dir, len, d, x, y, hw, f, flash, i, xx, lamp, ly) {
+  th = t * 0.07; c = cos(th); dir = c >= 0 ? 1 : -1
+  len = C * 0.7 * sqrt(ab(c)) * (s < 0 ? 1 : fade * fade)
+  flash = s < 0 && sin(th) > 0.93
+  for (d = 2; d <= len; d++) {
+    x = lx + dir * d; hw = 0.07 * d + 0.2
+    for (y = int(lampRow - hw); y <= lampRow + hw; y++) {
+      if (y < 1 || y >= surfRow - 1) continue
+      f = (1 - d / (C * 0.7)) * (1 - ab(y - lampRow) / (hw + 0.6)) * (0.4 + 0.6 * sqrt(ab(c)))
+      if (y == lampRow && d < len * 0.4) put(y, x, "▒", "38;5;3")
+      else if (f > 0.16) put(y, x, "░", "38;5;3")
+    }
+  }
+  if (flash) for (i = -2; i <= 2; i++) put(lampRow, lx + i * 2, "·", "38;5;3")
+  sea()
+  lamp = (s < 0) ? (flash ? "1;38;5;3" : "38;5;3") : (fade > 0.5 ? "38;5;3" : "38;5;8")
+  # Settling: the tower goes down with the water (never floats over it).
+  ly = lampRow + int((1 - fade) * (R - lampRow + 2))
+  put(ly - 1, lx, "▲", "38;5;9")
+  put(ly, lx - 1, "▐", "38;5;8"); put(ly, lx + 1, "▌", "38;5;8")
+  put(ly, lx, "█", lamp)
+  for (i = 1; i <= 4; i++) {
+    c = (i % 2) ? "38;5;9" : "38;5;6"
+    put(ly + i, lx - 1, i == 4 ? "▟" : "▐", c); put(ly + i, lx, "█", c); put(ly + i, lx + 1, i == 4 ? "▙" : "▌", c)
+  }
+  for (xx = lx - 3; xx <= lx + 3; xx++) put(ly + 5, xx, (xx == lx - 3 || xx == lx + 3) ? "▄" : "█", "38;5;8")
+  for (xx = lx - 2; xx <= lx + 2; xx++) put(ly + 6, xx, "█", "38;5;8")
+}
+
+# Mesh: a fixed honeycomb (grey links, nodes); packets travel from node to
+# node, lighting the links they pass (color4, fading to grey) and the nodes
+# they reach. Settling: the net goes dark from the edges in.
+function on(x, y) { return s < 0 || sqrt((x - mx) ^ 2 + 4 * (y - my) ^ 2) / md < fade }
+function ecell(e, k) {
+  if (ET[e] == 1) { CXx = NX[EA[e]] + k; CYy = NY[EA[e]] }
+  else if (ET[e] == 2) { CXx = NX[EA[e]] + k; CYy = NY[EA[e]] + k }
+  else { CXx = NX[EA[e]] - k; CYy = NY[EA[e]] + k }
+}
+function mesh(   i, e, k, age, a, b, n, pick, kk, col) {
+  for (e = 1; e <= ne; e++) for (k = 1; k < EL[e]; k++) {
+    ecell(e, k)
+    if (!on(CXx, CYy)) continue
+    age = ((CYy, CXx) in LIT) ? t - LIT[CYy, CXx] : 99
+    col = age < 5 ? "38;5;4" : age < 12 ? "38;5;12" : "38;5;8"
+    put(CYy, CXx, ET[e] == 1 ? "─" : ET[e] == 2 ? "╲" : "╱", col)
+  }
+  # Packets: PE edge, PF the node it left, PK position along the edge.
+  for (i = 1; i <= npk && s < 0; i++) {
+    if (!PE[i]) {
+      if (rand() < 0.15 && nn) { a = 1 + int(rand() * nn); if (DG[a]) { PE[i] = ADJ[a, 1 + int(rand() * DG[a])]; PF[i] = a; PK[i] = 0 } }
+      continue
+    }
+    e = PE[i]; PK[i] += (ET[e] == 1) ? 1 : 0.5
+    if (PK[i] >= EL[e]) {
+      b = (PF[i] == EA[e]) ? EZ[e] : EA[e]; NG[b] = t
+      # Next link: any but the way back.
+      n = DG[b]; pick = ADJ[b, 1 + int(rand() * n)]
+      if (pick == e && n > 1) for (kk = 1; kk <= n; kk++) if (ADJ[b, kk] != e && rand() < 0.6) { pick = ADJ[b, kk]; break }
+      if (pick == e && n > 1) for (kk = 1; kk <= n; kk++) if (ADJ[b, kk] != e) { pick = ADJ[b, kk]; break }
+      PE[i] = pick; PF[i] = b; PK[i] = 0
+      continue
+    }
+    k = (PF[i] == EA[e]) ? int(PK[i]) : EL[e] - int(PK[i])
+    ecell(e, k); LIT[CYy, CXx] = t
+    put(CYy, CXx, "•", "1;38;5;14")
+  }
+  for (i = 1; i <= nn; i++) {
+    if (!on(NX[i], NY[i])) continue
+    put(NY[i], NX[i], t - NG[i] < 4 && s < 0 ? "◆" : "•", t - NG[i] < 4 && s < 0 ? "1;38;5;6" : "38;5;12")
+  }
+}
+
+# Moon from half blocks in the terminal's text color: today's phase (the
+# terminator), the dark side not drawn; a halo of dots that slowly breathes;
+# now and then a shooting star. Settling: the moon sinks and the halo goes.
+function moonpx(px, py,   dx, dy, s2, xt) {
+  dx = px - mcx; dy = py - mcy
+  if (dx * dx + dy * dy > mr * mr) return 0
+  s2 = 1 - (dy * dy) / (mr * mr); s2 = s2 < 0 ? 0 : sqrt(s2)
+  xt = mr * cos(PI2 * ph) * s2
+  if (ph < 0.5) return dx > xt
+  return dx < -xt
+}
+function moon(   x, y, a, b, dx, dy, d, ang, off, k) {
+  off = int((1 - fade) * (mr + 4))
+  if (mr) for (y = int((mcy - mr) / 2) - 1; y <= int((mcy + mr) / 2) + 2; y++) for (x = mcx - mr - 3; x <= mcx + mr + 3; x++) {
+    a = moonpx(x, 2 * y - 1); b = moonpx(x, 2 * y)
+    if (a && b) put(y + off, x, "█", "39")
+    else if (a) put(y + off, x, "▀", "39")
+    else if (b) put(y + off, x, "▄", "39")
+    else if (s < 0) {
+      dx = x - mcx; dy = 2 * y - 0.5 - mcy; d = sqrt(dx * dx + dy * dy)
+      if (d > mr + 1.2 && d < mr + 2.6) {
+        ang = atan2(dy, dx)
+        if (sin(ang * 5 + t * 0.06) > 0.55) put(y, x, "·", "38;5;4")
+      }
+    }
+  }
+  if (s >= 0) { shT = 0; return }
+  # Shooting star: one cell a frame along a shallow slope; a ✦ head and a
+  # tail that cools (• color6, · color4, · color8); it burns out at the end.
+  if (!shT && rand() < 0.06) { shT = 1; shX = C * (0.05 + rand() * 0.4); shY = 1 + rand() * (top > 9 ? top - 8 : 2); shL = 24 + int(rand() * 16) }
+  if (!shT) return
+  for (k = 7; k >= 0; k--) {
+    a = shT - 1 - k
+    if (a < 0 || a > shL) continue
+    x = int(shX + a + 0.5); y = int(shY + a * 0.3 + 0.5)
+    if (y >= top - 1) continue
+    put(y, x, k == 0 ? "✦" : k <= 2 ? "•" : "·", k == 0 ? "1;39" : k <= 2 ? "38;5;6" : k <= 4 ? "38;5;4" : "38;5;8")
+  }
+  if (++shT > shL + 8) shT = 0
+}
+
+# Icebergs on a calm sea: ice in the text color with a frost shadow side,
+# bobbing and drifting; the part under water shows as a pale ▒. Settling: they
+# sink as the sea drains.
+function icebergs(   i, x, dx, h, base, top8, lo, y, e, k) {
+  sea()
+  for (i = 1; i <= 3; i++) {
+    if (s < 0) IX[i] += IV[i]
+    if (IX[i] - IW[i] > C) IX[i] = -IW[i]
+    if (IX[i] + IW[i] < 0) IX[i] = C + IW[i]
+    base = seaH * 8 * 0.45 * fade
+    for (x = int(IX[i] - IW[i]); x <= IX[i] + IW[i]; x++) {
+      if (x < 1 || x > C) continue
+      dx = (x - IX[i]) / IW[i]; if (dx < -1 || dx > 1) continue
+      h = IH[i] * (1 - ab(dx) ^ 1.6) * (0.82 + 0.18 * sin(x * 1.7 + i * 5)) * fade
+      top8 = base + h + 2 * sin(t * 0.08 + i * 2)
+      # Under water: from the crest down a little, pale.
+      for (y = R; y >= bandTop; y--) {
+        lo = (R - y) * 8
+        if (lo + 8 <= HF[x] && lo + 8 > base - h * 0.6) put(y, x, "▒", "38;5;14" under(y, x))
+      }
+      for (y = R; y >= 1; y--) {
+        lo = (R - y) * 8
+        if (lo + 8 <= HF[x]) continue
+        if (lo >= top8) break
+        e = int(top8 - lo + 0.5); k = dx > 0.25 ? "38;5;6" : "39"
+        put(y, x, e >= 8 ? "█" : EB[e < 1 ? 1 : e], k (e >= 8 ? "" : under(y, x)))
+      }
+    }
+  }
+}
+
+$1 == "f" {
+  if ($2 + 0 != R || $3 + 0 != C) { R = $2 + 0; C = $3 + 0; setup() }
+  s = $4 + 0
+  fade = (s < 0) ? 1 : (N - s) / N; if (fade < 0) fade = 0
+  for (i in G) delete G[i]
+  for (i in K) delete K[i]
+
+  stars()
+  if (SC == 3) sea()
+  else if (SC == 4) mountains()
+  else if (SC == 5) lighthouse()
+  else if (SC == 6) mesh()
+  else if (SC == 7) moon()
+  else if (SC == 8) icebergs()
+
+  # Banner: two sine waves drifting in opposite directions, shifted per row;
+  # where they add up, the blue brightens. Settling: 3/4, 2/4, 1/4, plain.
+  for (r = 1; r <= nrows; r++) for (j = 1; j <= rl[r]; j++) {
+    c = A[r, j]
+    if (c == " ") continue
+    if (c == "░") { put(top + r - 1, left + j - 1, c, (s >= 3) ? "38;5;12" : "2;38;5;12"); continue }
+    v = (S((j - 1) * 3 + t * 2 + (r - 1) * 7) + S((j - 1) * 5 - t * 3)) / 2
+    if (s >= 0) v = v * (3 - (s > 3 ? 3 : s)) / 4
+    put(top + r - 1, left + j - 1, c, (v < 45) ? "38;5;12" : (v < 65) ? "38;5;4" : (v < 82) ? "38;5;6" : "1;38;5;14")
+  }
+  if (s < 0) {
+    x = int((C - length(hint)) / 2) + 1
+    for (j = 1; j <= length(hint); j++) if (substr(hint, j, 1) != " ") put(hintRow, x + j - 1, substr(hint, j, 1), "2;39")
   }
 
-  # Keys one character at a time with a 0.08 s timeout (the animation tick).
-  # `read -N` turns ISIG back on, so Ctrl+C is a signal: the trap just flags it.
+  # Only the cells that changed since the last frame.
+  out = E "[?2026h"; lastk = "-"; cy = -1; cx = -1
+  for (y = 1; y <= R; y++) for (x = 1; x <= C; x++) {
+    if ((y, x) in G) { c = G[y, x]; k = K[y, x] } else { c = " "; k = "" }
+    cur = k "|" c
+    prev = ((y, x) in P) ? P[y, x] : "| "
+    if (prev == cur) continue
+    P[y, x] = cur
+    if (y != cy || x != cx) out = out E "[" y ";" x "H"
+    if (k != lastk) { out = out E "[0" (k != "" ? ";" k : "") "m"; lastk = k }
+    out = out c; cy = y; cx = x + 1
+  }
+  printf "%s%s[0m%s[?2026l", out, E, E > "/dev/stderr"
+  fflush("/dev/stderr")
+  print "k"; fflush()
+  t++
+}
+AWK
+
   tty=$(stty -g 2>/dev/null) || return 1
+  exec {out}>&1
+  # awk ignores SIGINT (inherited through exec): Ctrl+C is a key for us.
+  coproc SPLASH_AWK {
+    trap '' INT
+    exec "${awkc[@]}" -v art="$data" -v hint="$hint" -v N=6 -v SC="$sc" -v now="$(date +%s)" "$prog" 2>&"$out"
+  }
+  fdw=${SPLASH_AWK[1]}
   winch=$(trap -p WINCH)
   trap 'resized=1' WINCH
-  trap 'cc=1' INT
+  trap 'got_int=1' INT
+  trap '' PIPE
   stty -echo 2>/dev/null
   printf '\e[?1049h\e[?25l'
-  while ((! done)); do
-    frame
-    ((done)) && break
+  while ((!done)); do
+    if ((resized)); then
+      resized=0
+      read -r rows cols < <(stty size 2>/dev/null) || break
+      ((maxw + 4 <= cols && nrows + 4 <= rows)) || break
+    fi
+    # If awk died, the write fails (SIGPIPE is ignored here) and so does the read.
+    printf 'f %d %d %d\n' "$rows" "$cols" "$settle" >&"$fdw" || break
+    # 2 s with no answer = awk is stuck or gone: leave rather than hang the login.
+    read -r -t 2 _ <&"${SPLASH_AWK[0]}" || break
     key=""
-    # Faster frames while settling: the whole transition takes ~0.2 s.
+    # Faster frames while settling: the whole transition takes ~0.25 s.
+    # Status 1 = the terminal is gone (EOF/EIO), not a timeout: stop.
     IFS= read -r -s -N 1 -t "$tick" key
-    if ((cc)) || [[ -n $key ]]; then
+    (($? == 1)) && break
+    if ((got_int)) || [[ -n $key ]]; then
+      [[ $MOTD_TRANSITION == on ]] || done=1
       ((settle < 0)) && settle=0 tick=0.04
-      cc=0
+      got_int=0
       # An arrow (ESC [ A...) arrives as several characters: swallow the rest.
       [[ $key == $'\e' ]] && while IFS= read -r -s -N 1 -t 0.01 key; do :; done
     fi
-    if ((settle >= 0)); then ((settle++ >= 3)) && done=1; fi
-    t=$((t + 1))
+    if ((settle >= 0)); then ((settle++ >= 6)) && done=1; fi
   done
+  exec {fdw}>&-
+  wait "$SPLASH_AWK_PID" 2>/dev/null
+  exec {out}>&-
   printf '\e[0m\e[?25h\e[?1049l'
   stty "$tty" 2>/dev/null
-  trap - INT
+  trap - INT PIPE
   if [[ -n $winch ]]; then eval "$winch"; else trap - WINCH; fi
-  unset -f layout frame
   return 0
+}
+
+# ── Bars: Memory, Disk / and Load ──
+# 14 cells with eighth blocks (▏▎▍▌▋▊▉█) over a grey ░ track. The fill is
+# color12, color3 from 70 % and color9 from 90 %: palette slots that hold on
+# both the dark and the light background (color11 is orange in both themes).
+BAR_W=14
+C_WARN="\e[38;5;3m"
+C_CRIT="\e[38;5;9m"
+C_TRACK="\e[38;5;8m"
+
+bar() { # $1 = percent → the colored bar and the percent
+  local pct=$1 col=$C_ICON s="" track="" e full rem i
+  local -a part=("" ▏ ▎ ▍ ▌ ▋ ▊ ▉)
+  ((pct > 100)) && pct=100
+  ((pct < 0)) && pct=0
+  if ((pct >= 90)); then
+    col=$C_CRIT
+  elif ((pct >= 70)); then
+    col=$C_WARN
+  fi
+  e=$((pct * BAR_W * 8 / 100)) full=$((e / 8)) rem=$((e % 8))
+  for ((i = 0; i < full; i++)); do s+="█"; done
+  ((rem)) && s+=${part[rem]} && full=$((full + 1))
+  for ((i = full; i < BAR_W; i++)); do track+="░"; done
+  printf '%b%s%b%s%b %3d%%' "$col" "$s" "$C_TRACK" "$track" "$col" "$pct"
+}
+
+human() { # $1 = KiB → 6.1G, 15G, 1.8T
+  awk -v k="$1" 'BEGIN { split("K M G T P", u, " "); i = 1
+    while (k >= 1024 && i < 5) { k /= 1024; i++ }
+    printf (k < 10 ? "%.1f%s" : "%.0f%s"), k, u[i] }'
+}
+
+mem_line() {
+  local total avail used
+  total=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+  avail=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+  [[ -n $total && $total -gt 0 ]] || return
+  used=$((total - avail))
+  printf '%s  %b%s / %s' "$(bar $((used * 100 / total)))" "$C_VAL" "$(human "$used")" "$(human "$total")"
+}
+
+disk_line() { # like df: used / (used + available), rounded up
+  local size used avail
+  read -r size used avail < <(df -Pk / 2>/dev/null | awk 'NR == 2 {print $2, $3, $4}')
+  [[ -n $avail ]] && ((used + avail > 0)) || return
+  printf '%s  %b%s / %s' "$(bar $(((used * 100 + used + avail - 1) / (used + avail))))" \
+    "$C_VAL" "$(human "$used")" "$(human "$size")"
+}
+
+load_line() { # bar = 1-min load per core; spark = 15, 5, 1 min (oldest first)
+  local l1 l5 l15 n l spark="" v
+  local -a sp=(▁ ▂ ▃ ▄ ▅ ▆ ▇ █)
+  read -r l1 l5 l15 _ </proc/loadavg
+  n=$(nproc 2>/dev/null || echo 1)
+  for l in "$l15" "$l5" "$l1"; do
+    v=$((10#${l/./} * 8 / (n * 100)))
+    ((v > 7)) && v=7
+    spark+=${sp[v]}
+  done
+  printf '%s  %b%s %b%s · %s cpu' "$(bar $((10#${l1/./} / n)))" "$C_ICON" "$spark" "$C_VAL" "$l1" "$n"
+}
+
+# Everything below the sky: banner, info lines, date.
+body() {
+  echo "$ASCII" | sed "s/^/${PAD}/" | while IFS= read -r line; do
+    echo -e "${C_BANNER}${line}${RESET}"
+  done
+
+  p "${C_SEP}${SEP}"
+
+  p "${C_ICON}󰒋${RESET}  ${C_ICON}Host      ${RESET} ${C_VAL}$(cutv "$(hostname)")"
+  p "${C_ICON}󰌢${RESET}  ${C_ICON}Kernel    ${RESET} ${C_VAL}$(cutv "$(uname -r)")"
+  p "${C_ICON}󰅐${RESET}  ${C_ICON}Uptime    ${RESET} ${C_VAL}$(cutv "$(uptime -p | sed 's/up //')")"
+  p "${C_ICON}󰍛${RESET}  ${C_ICON}CPU       ${RESET} ${C_VAL}$(cutv "$(grep 'model name' /proc/cpuinfo | head -1 | cut -d: -f2 | xargs)")"
+  p "${C_ICON}󰘚${RESET}  ${C_ICON}Memory    ${RESET} $(mem_line)"
+  p "${C_ICON}󰋊${RESET}  ${C_ICON}Disk /    ${RESET} $(disk_line)"
+  p "${C_ICON}󰓅${RESET}  ${C_ICON}Load      ${RESET} $(load_line)"
+  p "${C_ICON}󰖟${RESET}  ${C_ICON}IP        ${RESET} ${C_VAL}$(cutv "$(hostname -I | awk '{print $1}')")"
+
+  echo
+  p "${C_DATE}󰃭  $(date +"%A %d %B %Y  %H:%M")"
+  p "${C_SEP}${SEP}"
 }
 
 if [[ $MOTD_ANIMATION == splash && ${NIVEK_MOTD_ANIM:-1} != 0 ]]; then
@@ -182,20 +645,4 @@ if [[ $MOTD_ANIMATION == splash && ${NIVEK_MOTD_ANIM:-1} != 0 ]]; then
 fi
 
 echo
-echo "$ASCII" | sed "s/^/${PAD}/" | while IFS= read -r line; do
-  echo -e "${C_BANNER}${line}${RESET}"
-done
-
-p "${C_SEP}${SEP}"
-
-p "${C_ICON}󰒋${RESET}  ${C_ICON}Host      ${RESET} ${C_VAL}$(cutv "$(hostname)")"
-p "${C_ICON}󰌢${RESET}  ${C_ICON}Kernel    ${RESET} ${C_VAL}$(cutv "$(uname -r)")"
-p "${C_ICON}󰅐${RESET}  ${C_ICON}Uptime    ${RESET} ${C_VAL}$(cutv "$(uptime -p | sed 's/up //')")"
-p "${C_ICON}󰍛${RESET}  ${C_ICON}CPU       ${RESET} ${C_VAL}$(cutv "$(grep 'model name' /proc/cpuinfo | head -1 | cut -d: -f2 | xargs)")"
-p "${C_ICON}󰘚${RESET}  ${C_ICON}Memory    ${RESET} ${C_VAL}$(cutv "$(free -h | awk '/Mem:/ {print $3 " / " $2}')")"
-p "${C_ICON}󰓅${RESET}  ${C_ICON}Load      ${RESET} ${C_VAL}$(cutv "$(uptime | awk -F'load average:' '{print $2}')")"
-p "${C_ICON}󰖟${RESET}  ${C_ICON}IP        ${RESET} ${C_VAL}$(cutv "$(hostname -I | awk '{print $1}')")"
-
-echo
-p "${C_DATE}󰃭  $(date +"%A %d %B %Y  %H:%M")"
-p "${C_SEP}${SEP}"
+body
