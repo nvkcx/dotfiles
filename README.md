@@ -122,21 +122,31 @@ name). It needs two different non-stow mechanisms instead:
   that opened the connection swallowed it, and Tailscale SSH has no PAM.)
   Its colors are the terminal's palette slots (blue `color12`, grey `color8`, the
   default text color), not fixed RGB, so it follows the dark/light theme on its
-  own, also over SSH. `dev-motd` asks (default **No**) whether to turn on the
+  own, also over SSH. Memory, `Disk /` and Load are bars (eighth blocks over a
+  grey track; yellow from 70 %, red from 90 %; Load is per core, with a 15→5→1
+  min sparkline). `dev-motd` asks (default **No**) whether to turn on the
   animated splash and stores the answer in `/etc/default/nivek-motd`
   (`MOTD_ANIMATION=splash|off`): with it, an SSH login first shows the banner
-  centered on the alternate screen with a Nord-blue aurora drifting over it,
-  until any key (the key only dismisses it), then it settles (~0.2 s) into the
-  usual MOTD; without it, just the usual MOTD. It also asks the name for the
+  centered on the alternate screen, a Nord-blue wave drifting over its letters,
+  inside a scene (`MOTD_SCENE`, a menu in `dev-motd`): `simple` (just the
+  banner, the default), `stars`, `sea`, `mountains`, `lighthouse`, `mesh`
+  (packets crossing a honeycomb net), `moon` (today's phase, shooting stars)
+  or `icebergs`. It runs until
+  any key (the key only dismisses it); with `MOTD_TRANSITION=on` the scene then
+  settles its own way in ~0.25 s (the sea drains, the moon sets...) before the
+  usual MOTD. The frames come from one awk coprocess (gawk, or mawk in
+  interactive mode) that only writes the cells that changed. The usual MOTD
+  itself is never animated. `dev-motd` also asks the name for the
   banner (`MOTD_NAME`, prefilled with the host's mesh name when it differs from
   the hostname), for hosts whose hostname can't be changed, like a cloud
   default `ip-172-31-18-47`; the MOTD's Host line keeps the real hostname.
   `toilet` (it draws the banner) is installed with apt if missing.
   `bootstrap --all` doesn't ask (keeps the current settings: off and the
-  hostname on a first install). `dev-motd --animation=on|off --name=TEXT`
-  changes them without asking, `--status` shows them and the drift against the
-  repo, `--remove` undoes everything, and `NIVEK_MOTD_ANIM=0` skips the splash
-  for one login.
+  hostname on a first install). `dev-motd --animation=on|off --scene=NAME
+  --transition=on|off --name=TEXT` changes them without asking, `--status`
+  shows them and the drift against the repo, `--remove` undoes everything,
+  `NIVEK_MOTD_ANIM=0` skips the splash for one login, and `NIVEK_MOTD_SCENE` /
+  `NIVEK_MOTD_TRANSITION` override the settings for a try.
 - Background jobs (`system/services/`, `system/timers/`) are installed as
   systemd `--user` units by `dev-services` (bootstrap menu option 15) — see
   [Background services](#background-services-systemd---user).
