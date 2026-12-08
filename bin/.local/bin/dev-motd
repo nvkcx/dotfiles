@@ -16,9 +16,14 @@ set -uo pipefail
 #                                 (hostname banner in a small animated scene
 #                                 until a key is pressed) or the usual static
 #                                 MOTD. Off unless you say yes.
-#                                 MOTD_SCENE=<name>: the splash's scene, one of
+#                                 MOTD_SCENE=<list>: the splash's scene, one of
 #                                 simple stars sea mountains lighthouse mesh
-#                                 moon icebergs (default simple).
+#                                 moon icebergs (default simple), or several
+#                                 separated by commas, which take turns.
+#                                 MOTD_ROTATE=random|cycle|daily: how a list
+#                                 takes turns (random: any but the last one;
+#                                 cycle: in order, one per login; daily: one
+#                                 per day). Default random.
 #                                 MOTD_TRANSITION=on|off: a quick settle into
 #                                 the MOTD after the key (default off).
 #                                 MOTD_NAME=<text>: the name in the banner, for
@@ -37,9 +42,10 @@ set -uo pipefail
 # Usage:
 #   dev-motd                      install; asks whether to turn the animation on
 #   dev-motd --animation=on|off   install with that setting, no question
-#   dev-motd --scene=NAME         splash scene (simple stars sea mountains
-#                                 lighthouse mesh moon icebergs, or 1-8),
-#                                 no question
+#   dev-motd --scene=LIST         splash scene (simple stars sea mountains
+#                                 lighthouse mesh moon icebergs, or 1-8), or
+#                                 several with commas to take turns, no question
+#   dev-motd --rotate=MODE        how a list takes turns: random, cycle, daily
 #   dev-motd --transition=on|off  settle into the MOTD after the key, no question
 #   dev-motd --name=TEXT          install with that banner name (--name= = hostname)
 #   dev-motd --status             what is installed, drift vs the repo, setting
@@ -48,7 +54,9 @@ set -uo pipefail
 #   (`dev-motd install|remove [NAME]` still works; NAME defaults to 99-nivek-banner)
 #
 # Interactive installs ask with dialog: the animation (yes/no, default No); if
-# it's on, the scene (a menu) and the transition (yes/no, default No); and the
+# it's on, the mode (one scene, random, in order or one per day), then the
+# scene (a menu) or the scenes that take turns (a checklist, all ticked the
+# first time), and the transition (yes/no, default No); and the
 # banner name (prefilled with the current one, else the
 # host's mesh name when it differs from the hostname, else the hostname). Both
 # are skipped, keeping the current values (animation off and the hostname on a
@@ -89,18 +97,19 @@ usage() { sed -n '/^# Usage:/,/^# =====/{/^# =====/d;s/^# \{0,1\}//;p}' "$(readl
 # ------------------------------------------------------------------------------
 SCENES=(simple stars sea mountains lighthouse mesh moon icebergs)
 
-# Current options into CUR_ANIM / CUR_SCENE / CUR_TRANS / CUR_NAME; empty when
-# not installed yet.
-CUR_ANIM="" CUR_SCENE="" CUR_TRANS="" CUR_NAME=""
+# Current options into CUR_ANIM / CUR_SCENE / CUR_ROTATE / CUR_TRANS /
+# CUR_NAME; empty when not installed yet.
+CUR_ANIM="" CUR_SCENE="" CUR_ROTATE="" CUR_TRANS="" CUR_NAME=""
 read_conf() {
   local key val
-  CUR_ANIM="" CUR_SCENE="" CUR_TRANS="" CUR_NAME=""
+  CUR_ANIM="" CUR_SCENE="" CUR_ROTATE="" CUR_TRANS="" CUR_NAME=""
   [[ -r $CONF ]] || return 0
   while IFS='=' read -r key val; do
     val=${val#[\"\']} val=${val%[\"\']}
     case $key in
       MOTD_ANIMATION) CUR_ANIM=${val// /} ;;
       MOTD_SCENE) CUR_SCENE=${val// /} ;;
+      MOTD_ROTATE) CUR_ROTATE=${val// /} ;;
       MOTD_TRANSITION) CUR_TRANS=${val// /} ;;
       MOTD_NAME) CUR_NAME=$val ;;
     esac
@@ -169,12 +178,88 @@ scene_name() {
   for i in "${SCENES[@]}"; do [[ $i == "$1" ]] && echo "$i" && return; done
 }
 
+# A comma list of scenes (names or 1-8) as known names, in order, without
+# repeats; returns 1 (and prints the bad one) if one isn't a scene.
+scene_list() {
+  local item n seen=" " out=""
+  local -a items=()
+  IFS=, read -ra items <<<"$1"
+  for item in "${items[@]}"; do
+    [[ -z $item ]] && continue
+    n=$(scene_name "$item")
+    [[ -n $n ]] || { echo "$item"; return 1; }
+    [[ $seen == *" $n "* ]] && continue
+    seen+="$n " out+="${out:+,}$n"
+  done
+  echo "${out:-simple}"
+}
+
+SCENE_DESC=("just the banner" "twinkling stars" "stars and rolling waves"
+  "mountains with snowy peaks" "a lighthouse sweeping the night" "a honeycomb net, packets"
+  "the moon, shooting stars" "icebergs on a calm sea")
+
+# Ask how the splash picks its scene; $1 = the current list, $2 = the current
+# rotation. Prints one, random, cycle or daily.
+ask_mode() {
+  local cur=one out r=""
+  [[ $1 == *,* ]] && cur=${2:-random}
+  [[ $cur =~ ^(one|random|cycle|daily)$ ]] || cur=random
+  if command -v dialog &>/dev/null && { : >/dev/tty; } 2>/dev/null; then
+    local -a items=(one "a single scene" random "take turns at random (never the same twice)"
+      cycle "take turns in order, one per login" daily "one scene a day, taking turns")
+    local -a radio=()
+    local i
+    for ((i = 0; i < ${#items[@]}; i += 2)); do
+      radio+=("${items[i]}" "${items[i + 1]}" "$([[ ${items[i]} == "$cur" ]] && echo on || echo off)")
+    done
+    if out=$(dialog --clear --title " MOTD splash scenes " --output-fd 3 --radiolist \
+      "One scene, or several that take turns?" 12 64 4 "${radio[@]}" 3>&1 >/dev/tty); then
+      clear >/dev/tty
+      echo "${out:-$cur}"
+    else
+      clear >/dev/tty 2>/dev/null
+      echo "$cur"
+    fi
+    return
+  fi
+  printf 'Splash scenes: one, random, cycle or daily [%s]: ' "$cur" >&2
+  read -r r </dev/tty || r=""
+  [[ $r =~ ^(one|random|cycle|daily)$ ]] || r=$cur
+  echo "$r"
+}
+
+# Ask which scenes take turns; $1 = the current list (all ticked when it has
+# fewer than two). Prints a comma list; the current one if nothing is ticked.
+ask_scenes() {
+  local cur=$1 out i r="" list
+  [[ $cur == *,* ]] || cur=$(IFS=,; echo "${SCENES[*]}")
+  if command -v dialog &>/dev/null && { : >/dev/tty; } 2>/dev/null; then
+    local -a items=()
+    for i in "${!SCENES[@]}"; do
+      items+=("${SCENES[i]}" "${SCENE_DESC[i]}" "$([[ ,$cur, == *",${SCENES[i]},"* ]] && echo on || echo off)")
+    done
+    if out=$(dialog --clear --title " MOTD splash scenes " --output-fd 3 --separate-output --checklist \
+      "Scenes that take turns (space ticks, Enter accepts):" 17 64 8 "${items[@]}" 3>&1 >/dev/tty); then
+      clear >/dev/tty
+      list=$(printf '%s' "$out" | tr '\n' ',' | sed 's/,$//')
+      echo "${list:-$cur}"
+    else
+      clear >/dev/tty 2>/dev/null
+      echo "$cur"
+    fi
+    return
+  fi
+  for i in "${!SCENES[@]}"; do printf '  %d %-11s %s\n' $((i + 1)) "${SCENES[i]}" "${SCENE_DESC[i]}" >&2; done
+  printf 'Scenes that take turns, with commas [%s]: ' "$cur" >&2
+  read -r r </dev/tty || r=""
+  list=$(scene_list "${r:-$cur}") || list=$cur
+  echo "$list"
+}
+
 # Ask for the splash scene on a terminal; $1 = the current one.
 ask_scene() {
   local cur=${1:-simple} out i n=0 r=""
-  local -a desc=("just the banner" "twinkling stars" "stars and rolling waves"
-    "mountains with snowy peaks" "a lighthouse sweeping the night" "a honeycomb net, packets"
-    "the moon, shooting stars" "icebergs on a calm sea")
+  local -a desc=("${SCENE_DESC[@]}")
   if command -v dialog &>/dev/null; then
     local -a items=()
     for i in "${!SCENES[@]}"; do
@@ -247,22 +332,25 @@ ask_name() {
   printf '%s' "${out:-$def}"
 }
 
-write_conf() { # $1 = splash | off, $2 = banner name ("" = hostname), $3 = scene, $4 = on | off
+write_conf() { # $1 = splash | off, $2 = banner name ("" = hostname), $3 = scene list, $4 = on | off, $5 = rotation
   local tmp
   tmp=$(mktemp) || return 1
   cat >"$tmp" <<EOF
 # Options for /etc/update-motd.d/$NAME. Written by dev-motd (dotfiles);
-# change them with: dev-motd --animation=on|off --scene=NAME --transition=on|off --name=TEXT
+# change them with: dev-motd --animation=on|off --scene=LIST --rotate=MODE --transition=on|off --name=TEXT
 #
 # MOTD_ANIMATION=splash  on an SSH login, the hostname banner in an animated
 #                        scene until a key is pressed, then the usual MOTD
 # MOTD_ANIMATION=off     the usual static MOTD
-# MOTD_SCENE=<name>      simple stars sea mountains lighthouse mesh moon
-#                        icebergs
+# MOTD_SCENE=<list>      simple stars sea mountains lighthouse mesh moon
+#                        icebergs; several, with commas, take turns
+# MOTD_ROTATE=MODE       how they take turns: random (never the same twice),
+#                        cycle (in order, one per login), daily (one a day)
 # MOTD_TRANSITION=on|off a quick settle into the MOTD after the key
 # MOTD_NAME=<text>       name in the banner; empty = the hostname
 MOTD_ANIMATION=$1
 MOTD_SCENE=$3
+MOTD_ROTATE=$5
 MOTD_TRANSITION=$4
 MOTD_NAME="$2"
 EOF
@@ -272,11 +360,20 @@ EOF
   return $rc
 }
 
+# "scene: moon" or "scenes: sea, moon, mesh (random)"; $1 = list, $2 = rotation.
+scene_desc() {
+  if [[ $1 == *,* ]]; then
+    echo "scenes: ${1//,/, } (${2:-random})"
+  else
+    echo "scene: $1"
+  fi
+}
+
 # ------------------------------------------------------------------------------
 # Actions
 # ------------------------------------------------------------------------------
 do_install() { # uses WANT / WANT_NAME (+ WANT_NAME_SET) from the flags
-  local want=$WANT scene=$WANT_SCENE trans=$WANT_TRANS name=$WANT_NAME src="$MOTD_SRC_DIR/$NAME" dst="$TARGET_DIR/$NAME"
+  local want=$WANT scene=$WANT_SCENE rotate=$WANT_ROTATE mode trans=$WANT_TRANS name=$WANT_NAME src="$MOTD_SRC_DIR/$NAME" dst="$TARGET_DIR/$NAME"
   local interactive=true mesh
   [[ -f $src ]] || die "Source not found: $src"
   [[ ${NONINTERACTIVE:-false} == true || ! -t 0 || ! -t 1 ]] && interactive=false
@@ -298,14 +395,25 @@ do_install() { # uses WANT / WANT_NAME (+ WANT_NAME_SET) from the flags
     fi
   fi
   # Scene and transition only matter with the splash (asked only then).
+  # The current list, cleaned (unknown names dropped).
+  local cur_list
+  cur_list=$(scene_list "${CUR_SCENE:-simple}") || cur_list=simple
   if [[ -z $scene ]]; then
     if [[ $interactive == true && $want == splash ]]; then
-      scene=$(ask_scene "$(scene_name "$CUR_SCENE")")
+      mode=$(ask_mode "$cur_list" "$CUR_ROTATE")
+      if [[ $mode == one ]]; then
+        scene=$(ask_scene "${cur_list%%,*}")
+      else
+        scene=$(ask_scenes "$cur_list")
+        [[ -n $rotate ]] || rotate=$mode
+      fi
     else
-      scene=$(scene_name "${CUR_SCENE:-simple}")
+      scene=$cur_list
     fi
   fi
   [[ -n $scene ]] || scene=simple
+  [[ -n $rotate ]] || rotate=${CUR_ROTATE:-random}
+  [[ $rotate =~ ^(random|cycle|daily)$ ]] || rotate=random
   if [[ -z $trans ]]; then
     if [[ $interactive == true && $want == splash ]]; then
       trans=$(ask_transition "$CUR_TRANS")
@@ -336,8 +444,8 @@ do_install() { # uses WANT / WANT_NAME (+ WANT_NAME_SET) from the flags
   fi
   ok "MOTD installed"
 
-  write_conf "$want" "$name" "$scene" "$trans" || die "Couldn't write $CONF"
-  ok "Animation: $want, scene: $scene, transition: $trans, banner name: ${name:-$(hostname) (hostname)} ($CONF)"
+  write_conf "$want" "$name" "$scene" "$trans" "$rotate" || die "Couldn't write $CONF"
+  ok "Animation: $want, $(scene_desc "$scene" "$rotate"), transition: $trans, banner name: ${name:-$(hostname) (hostname)} ($CONF)"
 
   touch "$HUSH" && ok "Created ~/.hushlogin (zsh prints the MOTD, PAM stays quiet)"
   info "Shown on your next SSH login (zsh, outside tmux)"
@@ -368,7 +476,7 @@ do_status() {
   fi
   read_conf
   info "Animation: ${CUR_ANIM:-off (no $CONF)}"
-  info "Scene: ${CUR_SCENE:-simple}, transition: ${CUR_TRANS:-off}"
+  info "$(scene_desc "${CUR_SCENE:-simple}" "${CUR_ROTATE:-random}"), transition: ${CUR_TRANS:-off}"
   info "Banner name: ${CUR_NAME:-$(hostname) (hostname)}"
   if [[ -e $HUSH ]]; then
     ok "$HUSH: present"
@@ -381,7 +489,7 @@ do_status() {
 # ------------------------------------------------------------------------------
 # Main
 # ------------------------------------------------------------------------------
-ACTION=install WANT="" WANT_SCENE="" WANT_TRANS="" WANT_NAME="" WANT_NAME_SET=0
+ACTION=install WANT="" WANT_SCENE="" WANT_ROTATE="" WANT_TRANS="" WANT_NAME="" WANT_NAME_SET=0
 while (($#)); do
   case $1 in
     -h | --help)
@@ -395,9 +503,10 @@ while (($#)); do
     --animation=off) WANT=off ;;
     --animation=*) die "Unknown animation '${1#*=}' (on or off)" ;;
     --scene=*)
-      WANT_SCENE=$(scene_name "${1#*=}")
-      [[ -n $WANT_SCENE ]] || die "Unknown scene '${1#*=}' (${SCENES[*]}, or 1-8)"
+      WANT_SCENE=$(scene_list "${1#*=}") || die "Unknown scene '$WANT_SCENE' (${SCENES[*]}, or 1-8)"
       ;;
+    --rotate=random | --rotate=cycle | --rotate=daily) WANT_ROTATE=${1#*=} ;;
+    --rotate=*) die "Unknown rotation '${1#*=}' (random, cycle or daily)" ;;
     --transition=on | --transition=off) WANT_TRANS=${1#*=} ;;
     --transition=*) die "Unknown transition setting '${1#*=}' (on or off)" ;;
     --name=*) WANT_NAME=${1#--name=} WANT_NAME_SET=1 ;;
