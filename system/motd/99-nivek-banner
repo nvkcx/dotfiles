@@ -29,9 +29,13 @@ cutv() {
 # Options from /etc/default/nivek-motd, written by dev-motd (NIVEK_MOTD_CONF
 # overrides the path, for tests). Read as KEY=value lines, never sourced.
 #   MOTD_ANIMATION=splash|off   the animated splash (see splash() below)
-#   MOTD_SCENE=<name|1-8>       the splash's scene: simple, stars, sea,
+#   MOTD_SCENE=<list>           the splash's scene, or several separated by
+#                               commas to take turns: simple, stars, sea,
 #                               mountains, lighthouse, mesh, moon, icebergs
-#                               (default simple)
+#                               (or 1-8; default simple)
+#   MOTD_ROTATE=random|cycle|daily  how a list takes turns (default random):
+#                               random = any but the last one, cycle = in
+#                               order one per login, daily = one per day
 #   MOTD_TRANSITION=on|off      on a key, a quick settle into the MOTD
 #                               (default off: the splash just closes)
 #   MOTD_NAME=<text>            name for the banner when the hostname isn't a
@@ -39,10 +43,11 @@ cutv() {
 #                               default like ip-172-31-18-47); empty = hostname.
 #                               The Host line below always shows the real one.
 # NIVEK_MOTD_ANIM=0 turns the splash off for one run. For tests:
-# NIVEK_MOTD_SCENE / NIVEK_MOTD_TRANSITION override the two settings and
-# NIVEK_MOTD_HINT replaces "press any key".
+# NIVEK_MOTD_SCENE / NIVEK_MOTD_ROTATE / NIVEK_MOTD_TRANSITION override the
+# settings and NIVEK_MOTD_HINT replaces "press any key".
 MOTD_ANIMATION=off
 MOTD_SCENE=simple
+MOTD_ROTATE=random
 MOTD_TRANSITION=off
 MOTD_NAME=""
 CONF=${NIVEK_MOTD_CONF:-/etc/default/nivek-motd}
@@ -52,12 +57,14 @@ if [[ -r $CONF ]]; then
     case $key in
       MOTD_ANIMATION) MOTD_ANIMATION=${val// /} ;;
       MOTD_SCENE) MOTD_SCENE=${val// /} ;;
+      MOTD_ROTATE) MOTD_ROTATE=${val// /} ;;
       MOTD_TRANSITION) MOTD_TRANSITION=${val// /} ;;
       MOTD_NAME) MOTD_NAME=$val ;;
     esac
   done <"$CONF"
 fi
 MOTD_SCENE=${NIVEK_MOTD_SCENE:-$MOTD_SCENE}
+MOTD_ROTATE=${NIVEK_MOTD_ROTATE:-$MOTD_ROTATE}
 MOTD_TRANSITION=${NIVEK_MOTD_TRANSITION:-$MOTD_TRANSITION}
 BANNER_NAME=${MOTD_NAME:-$HOST}
 
@@ -70,11 +77,62 @@ fi
 
 p() { echo -e "${PAD}$*${RESET}"; }
 
+# ── Which scene this login ──
+SCENES=(simple stars sea mountains lighthouse mesh moon icebergs)
+
+# MOTD_SCENE as known names (1-8 become names), in order, without repeats;
+# simple if nothing in it is known.
+scene_list() {
+  local item i seen=" "
+  local -a items=() out=()
+  IFS=, read -ra items <<<"$MOTD_SCENE"
+  for item in "${items[@]}"; do
+    [[ $item =~ ^[1-8]$ ]] && item=${SCENES[item - 1]}
+    for i in "${SCENES[@]}"; do
+      [[ $i == "$item" && $seen != *" $i "* ]] && out+=("$i") && seen+="$i "
+    done
+  done
+  ((${#out[@]})) || out=(simple)
+  printf '%s\n' "${out[@]}"
+}
+
+# The scene for this login. With a list, the last one shown is kept per user
+# in ~/.cache/nivek-motd/last-scene (the MOTD runs as the user, from zsh):
+# random takes any other one, cycle the next one, daily the day's one (by the
+# local date, the same all day; needs no state).
+LAST_SCENE_FILE=${XDG_CACHE_HOME:-$HOME/.cache}/nivek-motd/last-scene
+pick_scene() {
+  local -a list=()
+  local n last="" i idx=0 lastpos=-1
+  mapfile -t list < <(scene_list)
+  n=${#list[@]}
+  if ((n == 1)); then
+    echo "${list[0]}"
+    return
+  fi
+  [[ -r $LAST_SCENE_FILE ]] && read -r last <"$LAST_SCENE_FILE"
+  for i in "${!list[@]}"; do [[ ${list[i]} == "$last" ]] && lastpos=$i; done
+  case $MOTD_ROTATE in
+    cycle) idx=$(((lastpos + 1) % n)) ;;
+    daily) idx=$(($(date -d "$(date +%F) 12:00" +%s) / 86400 % n)) ;;
+    *)
+      if ((lastpos < 0)); then
+        idx=$((RANDOM % n))
+      else
+        idx=$((RANDOM % (n - 1)))
+        ((idx >= lastpos)) && idx=$((idx + 1))
+      fi
+      ;;
+  esac
+  echo "${list[idx]}"
+}
+
 # Splash (opt-in: MOTD_ANIMATION=splash in /etc/default/nivek-motd, which
 # dev-motd writes after asking; off by default). On a real terminal, i.e. the
 # SSH login where zsh/.zshrc prints the MOTD (pam_motd writes it to a file and
 # never gets here), the banner sits centered on the alternate screen, with a
-# Nord-blue wave drifting over its letters, inside a scene (MOTD_SCENE):
+# Nord-blue wave drifting over its letters, inside a scene (MOTD_SCENE; a
+# list takes turns, see pick_scene):
 #   1 simple      just the banner
 #   2 stars       twinkling stars
 #   3 sea         stars, and two layers of waves rolling along the bottom
@@ -101,7 +159,7 @@ splash() {
   local LC_ALL=C.UTF-8
   local -a art=()
   local line x s data="" rows cols maxw=0 nrows=0 key got_int=0 resized=0 settle=-1
-  local done=0 tty winch tick=0.08 out fdw prog sc hint=${NIVEK_MOTD_HINT:-press any key}
+  local done=0 tty winch tick=0.08 out fdw prog sc scene hint=${NIVEK_MOTD_HINT:-press any key}
   [[ -t 0 && -t 1 && ${TERM:-dumb} != dumb ]] || return 1
   # mawk (Debian's default awk) reads its input in blocks and would never
   # answer frame by frame: -W interactive makes it read line by line.
@@ -125,14 +183,18 @@ splash() {
   done
   read -r rows cols < <(stty size 2>/dev/null) || return 1
   ((maxw + 4 <= cols && nrows + 4 <= rows)) || return 1
-  case $MOTD_SCENE in
-    2 | stars) sc=2 ;;
-    3 | sea) sc=3 ;;
-    4 | mountains) sc=4 ;;
-    5 | lighthouse) sc=5 ;;
-    6 | mesh) sc=6 ;;
-    7 | moon) sc=7 ;;
-    8 | icebergs) sc=8 ;;
+  scene=$(pick_scene)
+  if [[ -n ${HOME:-} ]] && mkdir -p "${LAST_SCENE_FILE%/*}" 2>/dev/null; then
+    printf '%s\n' "$scene" >"$LAST_SCENE_FILE" 2>/dev/null
+  fi
+  case $scene in
+    stars) sc=2 ;;
+    sea) sc=3 ;;
+    mountains) sc=4 ;;
+    lighthouse) sc=5 ;;
+    mesh) sc=6 ;;
+    moon) sc=7 ;;
+    icebergs) sc=8 ;;
     *) sc=1 ;;
   esac
 
