@@ -697,6 +697,20 @@ load_line() { # bar = 1-min load per core; spark = 15, 5, 1 min (oldest first)
   printf '%s  %b%s %b%s · %s cpu' "$(bar $((10#${l1/./} / n)))" "$C_ICON" "$spark" "$C_VAL" "$l1" "$n"
 }
 
+# x86 has "model name" in /proc/cpuinfo; ARM (AWS Graviton, phones) only has
+# hex part numbers there, so lscpu's vendor + model (ARM Neoverse-N1), else
+# the architecture.
+cpu_name() {
+  local m
+  m=$(awk -F': *' '/^model name/ {print $2; exit}' /proc/cpuinfo 2>/dev/null)
+  if [[ -z $m ]] && command -v lscpu >/dev/null 2>&1; then
+    m=$(LC_ALL=C lscpu 2>/dev/null | awk -F': *' '/^Vendor ID/ {v = $2} /^Model name/ && !n {n = $2} END {
+      if (n == "" || n == "-") exit
+      print (v != "" && index(n, v) != 1 ? v " " : "") n }')
+  fi
+  echo "${m:-$(uname -m)}" | xargs
+}
+
 # Everything below the sky: banner, info lines, date.
 body() {
   echo "$ASCII" | sed "s/^/${PAD}/" | while IFS= read -r line; do
@@ -708,7 +722,7 @@ body() {
   p "${C_ICON}󰒋${RESET}  ${C_ICON}Host      ${RESET} ${C_VAL}$(cutv "$(hostname)")"
   p "${C_ICON}󰌢${RESET}  ${C_ICON}Kernel    ${RESET} ${C_VAL}$(cutv "$(uname -r)")"
   p "${C_ICON}󰅐${RESET}  ${C_ICON}Uptime    ${RESET} ${C_VAL}$(cutv "$(uptime -p | sed 's/up //')")"
-  p "${C_ICON}󰍛${RESET}  ${C_ICON}CPU       ${RESET} ${C_VAL}$(cutv "$(grep 'model name' /proc/cpuinfo | head -1 | cut -d: -f2 | xargs)")"
+  p "${C_ICON}󰍛${RESET}  ${C_ICON}CPU       ${RESET} ${C_VAL}$(cutv "$(cpu_name)")"
   p "${C_ICON}󰘚${RESET}  ${C_ICON}Memory    ${RESET} $(mem_line)"
   p "${C_ICON}󰋊${RESET}  ${C_ICON}Disk /    ${RESET} $(disk_line)"
   p "${C_ICON}󰓅${RESET}  ${C_ICON}Load      ${RESET} $(load_line)"
