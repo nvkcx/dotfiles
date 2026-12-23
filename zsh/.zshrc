@@ -66,7 +66,7 @@ if [[ -f "${ZINIT_HOME}/zinit.zsh" ]]; then
 fi
 
 # Our own completions dir must be on fpath BEFORE compinit scans it. It holds
-# the zsh-completions/ package (_ssh, _mycli, _tailscale, _tmuxp) plus any file
+# the zsh-completions/ package (_nivek_ssh, _mycli, _tailscale, _tmuxp) plus any file
 # a dev-* CLI drops here on its own host (e.g. `dev-pagipage-domains
 # --set-autocompletions` on nivek-core -> ~/.zsh/completions/_dev-pagipage-domains).
 # Added after compinit it only ever worked by luck: a stale ~/.zcompdump, or a
@@ -213,9 +213,7 @@ zstyle ':fzf-tab:complete:z:*' fzf-preview \
 
 zstyle ':fzf-tab:complete:systemctl:*' disabled-on any
 
-# ssh/scp hosts come already ordered (online, offline by last seen, local):
-# don't let completion re-sort them alphabetically
-zstyle ':completion:*:(ssh|scp):*' sort false
+# ssh/scp host menu order is set by _nivek_ssh itself (sort false, per call)
 
 # ssh/scp hosts left out of completion (the ssh entry stays: `ssh enrk-mac` works)
 zstyle ':nivek:ssh-hosts' hide enrk-mac

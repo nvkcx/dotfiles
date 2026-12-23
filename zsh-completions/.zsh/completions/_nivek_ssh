@@ -1,4 +1,8 @@
-#compdef ssh scp
+#compdef ssh scp sftp rsync
+
+# zsh's own completions do the work (all options, "-o" values, remote paths after
+# "host:"); only the host list is replaced by the tailnet menu below. The file has
+# its own name so it does not shadow the system _ssh.
 
 # SSH host list for completion, filtered by the active tailnet.
 # Reads ~/.ssh/config and ~/.ssh/config.local. In config.local the hosts live in
@@ -52,7 +56,14 @@ _ssh_host_list() {
 # codes in it, so each state is its own group and fzf-tab colors whole groups
 # (group-colors, palette indexes so they follow the kitty theme). Bonus: the
 # '<' / '>' switch-group keys jump between online / offline / local.
+# Stands in for zsh's _ssh_hosts while completing (see the bottom of this file),
+# so it takes the suffix flags _ssh passes (-S, -r, -q). A typed "user@" is kept
+# and only the host is completed.
 _ssh_hosts_complete() {
+  local -a sfx
+  zparseopts -D -E -a sfx S: r: q
+  compset -P '*@'
+
   # Declare every local once (re-declaring an existing local makes zsh print it).
   local -A on os tag ago cls_of
   local -a online_h offline_h other_h cands d_on d_off d_oth gcol
@@ -88,7 +99,7 @@ _ssh_hosts_complete() {
   other_h=(${(o)other_h})
 
   cands=($online_h $offline_h $other_h)
-  (( ${#cands} )) || return
+  (( ${#cands} )) || return 1
 
   # Pad name and tag so the columns line up in the fzf menu.
   for h in $cands; do
@@ -128,38 +139,47 @@ _ssh_hosts_complete() {
   (( ${#online_h} ))  && gcol+=($'\e[32m')
   (( ${#offline_h} )) && gcol+=($'\e[90m')
   (( ${#other_h} ))   && gcol+=($'\e[39m')
-  zstyle ':fzf-tab:complete:(ssh|scp):*' group-colors $gcol
-  zstyle ':fzf-tab:complete:(ssh|scp):*' show-group quiet
+  zstyle ':fzf-tab:complete:(ssh|scp|sftp|rsync):*' group-colors $gcol
+  zstyle ':fzf-tab:complete:(ssh|scp|sftp|rsync):*' show-group quiet
 
+  # Keep our order (online first): fzf-tab would re-sort each group otherwise.
+  zstyle ':completion:*:(ssh|scp|sftp|rsync):*' sort false
+
+  local before=$compstate[nmatches]
   # -V: unsorted groups -> keep our order inside each one.
-  (( ${#online_h} ))  && compadd -V ssh-online  -X online  -d d_on  -a online_h
-  (( ${#offline_h} )) && compadd -V ssh-offline -X offline -d d_off -a offline_h
-  (( ${#other_h} ))   && compadd -V ssh-local   -X local   -d d_oth -a other_h
+  (( ${#online_h} ))  && compadd $sfx -V ssh-online  -X online  -d d_on  -a online_h
+  (( ${#offline_h} )) && compadd $sfx -V ssh-offline -X offline -d d_off -a offline_h
+  (( ${#other_h} ))   && compadd $sfx -V ssh-local   -X local   -d d_oth -a other_h
+  (( compstate[nmatches] > before ))
 }
 
-case "$service" in
-  ssh)
-    # ssh: flags with proper values + hosts (tailnet-aware, online/offline ordered)
-    _arguments -s \
-      '-i[identity file]:key file:_files' \
-      '-p[port]:port number:' \
-      '-l[login name]:user:' \
-      '-F[config file]:config:_files' \
-      '-o[option]:option:' \
-      '-J[jump host]:proxy host:_ssh_hosts_complete' \
-      '*:host:_ssh_hosts_complete'
-    ;;
-  scp)
-    # scp: offer host: targets + local files
-    local -a hosts
-    hosts=(${(f)"$(_ssh_host_list)"})
-    if [[ "$PREFIX" == *:* ]]; then
-      _files
-    else
-      local -a host_targets=("${hosts[@]/%/:}")
-      _alternative \
-        'files:local file:_files' \
-        'hosts:remote host:compadd -a host_targets'
-    fi
-    ;;
-esac
+# Drop the styles a previous host menu set, so option lists look as usual.
+zstyle -d ':fzf-tab:complete:(ssh|scp|sftp|rsync):*' group-colors
+zstyle -d ':fzf-tab:complete:(ssh|scp|sftp|rsync):*' show-group
+zstyle -d ':completion:*:(ssh|scp|sftp|rsync):*' sort
+
+# No local login names in the host menu (type "user@" by hand).
+zstyle ':completion:*:(ssh|scp|sftp):*' tag-order '! users'
+
+# Host position of scp/rsync: handled here to list hosts before local files
+# (and because _rsync asks the generic _hosts). The pattern is the options whose
+# argument is the current word.
+local optarg='-[iPFoJclSDX]'
+[[ $service == rsync ]] && optarg='-e'
+
+if [[ $service == (scp|rsync) && "$PREFIX" != (-*|*[:/]*|.*|\~*)
+      && "${words[CURRENT-1]}" != ${~optarg} ]]; then
+  _ssh_hosts_complete -S:
+  _files
+elif [[ $service == rsync ]]; then
+  _rsync "$@"
+else
+  # Override _ssh_hosts only for this call.
+  {
+    _ssh_hosts() { _ssh_hosts_complete "$@" }
+    _ssh "$@"
+  } always {
+    unfunction _ssh_hosts
+    autoload -Uz _ssh_hosts
+  }
+fi
