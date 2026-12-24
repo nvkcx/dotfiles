@@ -111,6 +111,19 @@ autoload -Uz compinit
 }
 (( ${+functions[zinit]} )) && zinit cdreplay -q
 
+# Register our own completions by their #compdef line, whatever the dump says.
+# Debian's /etc/zsh/zshrc runs compinit before this file, so the dump can be
+# written without ~/.zsh/completions and `compinit -C` above then loads it as is.
+() {
+  local file tag names
+  for file in $HOME/.zsh/completions/_*(N-.); do
+    read -r tag names < $file
+    [[ $tag == '#compdef' && -n $names ]] || continue
+    autoload -Uz ${file:t}
+    compdef ${file:t} ${=names}
+  done
+}
+
 # ===============================================================================
 # ENVIRONMENT
 # ===============================================================================
